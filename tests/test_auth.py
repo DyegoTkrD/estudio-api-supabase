@@ -145,7 +145,15 @@ def test_config_faltando_derruba_no_boot(monkeypatch):
 
     from estudio_api.app import create_app
 
-    for nome in ("DATA_DIR", "RELAY_SECRET", "CEREBRO_URL", "CEREBRO_TOKEN"):
+    for nome in (
+        "DATA_DIR",
+        "RELAY_SECRET",
+        "CEREBRO_URL",
+        "CEREBRO_TOKEN",
+        "SUPABASE_URL",
+        "SUPABASE_PUBLISHABLE_KEY",
+        "SUPABASE_ALLOWED_EMAIL",
+    ):
         monkeypatch.delenv(f"ESTUDIO_{nome}", raising=False)
     with pytest.raises(ValidationError):
         create_app()

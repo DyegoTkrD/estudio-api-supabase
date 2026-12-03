@@ -19,6 +19,7 @@ from .config import Settings
 from .db import encerrar_interrompidas, migrar
 from .erros import ErroApi
 from .relay import assinatura_valida
+from .supabase_auth import SupabaseAuth
 
 log = logging.getLogger("estudio_api")
 
@@ -36,15 +37,27 @@ def create_app(
     if n := encerrar_interrompidas(settings.data_dir / "estudio.db"):
         log.warning("execuções interrompidas encerradas no boot: %s", n)
     cerebro = Cerebro(str(settings.cerebro_url), settings.cerebro_token, transport)
+    supabase_auth = (
+        SupabaseAuth(
+            str(settings.supabase_url),
+            settings.supabase_publishable_key or "",
+            settings.supabase_allowed_email or "",
+        )
+        if settings.supabase_auth_enabled
+        else None
+    )
 
     @asynccontextmanager
     async def ciclo(_: FastAPI) -> AsyncIterator[None]:
         yield
         cerebro.close()
+        if supabase_auth:
+            supabase_auth.close()
 
     app = FastAPI(title="estudio-api", lifespan=ciclo, docs_url=None, redoc_url=None)
     app.state.settings = settings
     app.state.cerebro = cerebro
+    app.state.supabase_auth = supabase_auth
     for modulo in (auth, projetos, criacao, conversa):
         app.include_router(modulo.router)
 

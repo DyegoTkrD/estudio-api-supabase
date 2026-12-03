@@ -26,12 +26,12 @@ class Login(BaseModel):
     senha: str = Field(min_length=1, max_length=1000)
 
 
-def _sessao_front(usuario: str) -> dict:
-    """Formato `SecondBrainSession` do front; o Cérebro não tem e-mail."""
+def _sessao_front(usuario: str, *, supabase: bool = False) -> dict:
+    """Formato de sessão consumido pelo frontend."""
     return {
         "userName": usuario,
-        "userEmail": "",
-        "authSource": "second-brain",
+        "userEmail": usuario if supabase else "",
+        "authSource": "supabase" if supabase else "second-brain",
         "agentEnvironment": "Cérebro",
         "connected": True,
     }
@@ -54,6 +54,8 @@ def _bloqueado(conn: sqlite3.Connection, agora: float) -> bool:
 def login(
     dados: Login, request: Request, response: Response, conn: sqlite3.Connection = Depends(banco)
 ) -> dict:
+    if request.app.state.settings.supabase_auth_enabled:
+        raise ErroApi(410, "LOGIN_SUPABASE", "O login do Estúdio é feito pelo Supabase.")
     agora = time.time()
     # O limite vem antes da chamada: o /api/eu do Cérebro não tem limite próprio.
     if _bloqueado(conn, agora):
@@ -89,6 +91,8 @@ def login(
 
 @router.get("")
 def obter(linha: sqlite3.Row = Depends(sessao)) -> dict:
+    if isinstance(linha, dict):
+        return _sessao_front(linha["email"], supabase=True)
     return _sessao_front(linha["usuario"])
 
 
@@ -98,5 +102,6 @@ def logout(
     linha: sqlite3.Row = Depends(sessao),
     conn: sqlite3.Connection = Depends(banco),
 ) -> None:
-    conn.execute("UPDATE sessoes SET revogada = 1 WHERE id = ?", (linha["id"],))
+    if isinstance(linha, sqlite3.Row):
+        conn.execute("UPDATE sessoes SET revogada = 1 WHERE id = ?", (linha["id"],))
     response.delete_cookie(COOKIE, path="/api", httponly=True, secure=True, samesite="strict")

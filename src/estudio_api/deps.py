@@ -26,7 +26,21 @@ def hash_sessao(valor: str) -> str:
     return hashlib.sha256(valor.encode()).hexdigest()
 
 
-def sessao(request: Request, conn: sqlite3.Connection = Depends(banco)) -> sqlite3.Row:
+def sessao(
+    request: Request, conn: sqlite3.Connection = Depends(banco)
+) -> sqlite3.Row | dict[str, str]:
+    autorizacao = request.headers.get("authorization", "")
+    if request.app.state.settings.supabase_auth_enabled:
+        if not autorizacao.startswith("Bearer "):
+            raise ErroApi(401, "NAO_AUTENTICADO", "Entre com sua conta do Supabase.")
+        return {
+            **request.app.state.supabase_auth.usuario(autorizacao.removeprefix("Bearer ")),
+            "auth_source": "supabase",
+        }
+    if autorizacao.startswith("Bearer "):
+        raise ErroApi(
+            503, "SUPABASE_NAO_CONFIGURADO", "A autenticação Supabase não está configurada."
+        )
     valor = request.cookies.get(COOKIE)
     linha = (
         conn.execute(
