@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+
+from test_importacao import VITE, _zip, importar
+
+
+def _importar(logado) -> str:
+    r = importar(logado, _zip(VITE))
+    assert r.status_code == 200, r.text
+    return r.json()["projectId"]
+
+
+def _git_log(settings, pid: str) -> list[str]:
+    raiz = settings.data_dir / "projetos" / pid
+    saida = subprocess.run(
+        ["git", f"--git-dir={raiz / 'git'}", "log", "--format=%s"],
+        capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    return saida.splitlines()
+
+
+def test_mensagem_run_ok_diff_pendente_aceitar_um_descartar_outro(logado, settings, cerebro):
+    pid = _importar(logado)
+    cerebro.proxima_resposta = "Troquei o título."
+    cerebro.proximas_alteracoes = {
+        "index.html": "<title>Novo</title>\n",
+        "src/novo.js": "export const x = 1\n",
+    }
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "troque o título da página"})
+    assert r.status_code == 202
+    corpo = r.json()
+    assert corpo["userMessage"]["role"] == "usuario"
+    assert corpo["userMessage"]["content"] == "troque o título da página"
+    assert cerebro.mensagens[-1]["somente_leitura"] is False
+
+    run = logado.get(f"/api/runs/{corpo['runId']}").json()
+    assert run["status"] == "ok" and run["percent"] == 100
+    assert run["result"]["agentMessage"]["content"] == "Troquei o título."
+    diffs = {d["filePath"]: d for d in run["result"]["workspace"]["diffs"]}
+    assert set(diffs) == {"index.html", "src/novo.js"}
+    titulo = diffs["index.html"]
+    assert titulo["changeType"] == "modificado" and titulo["status"] == "pendente"
+    assert {"type": "del", "oldLine": 1, "text": "<title>Velho</title>"} in titulo["lines"]
+    assert {"type": "add", "newLine": 1, "text": "<title>Novo</title>"} in titulo["lines"]
+    assert diffs["src/novo.js"]["changeType"] == "adicionado"
+    # Pendente: nada foi commitado pelo resultado do agente.
+    assert _git_log(settings, pid) == ["Estado inicial"]
+    # Consultar de novo não reaplica.
+    assert logado.get(f"/api/runs/{corpo['runId']}").json()["status"] == "ok"
+
+    ws = logado.post(
+        f"/api/projects/{pid}/diffs/{titulo['id']}/decision", json={"status": "aceito"}
+    ).json()
+    assert [d["filePath"] for d in ws["diffs"]] == ["src/novo.js"]
+    assert ws["project"]["pendingDiffs"] == 1
+    assert _git_log(settings, pid) == ["Aceita index.html", "Estado inicial"]
+
+    novo = ws["diffs"][0]
+    ws = logado.post(
+        f"/api/projects/{pid}/diffs/{novo['id']}/decision", json={"status": "descartado"}
+    ).json()
+    assert ws["diffs"] == []
+    work = settings.data_dir / "projetos" / pid / "work"
+    assert not (work / "src" / "novo.js").exists()
+    assert (work / "index.html").read_text() == "<title>Novo</title>\n"
+    assert [m["role"] for m in ws["messages"]] == ["usuario", "agente"]
+
+
+def test_descartar_restaura_original_e_decision_all(logado, settings, cerebro):
+    pid = _importar(logado)
+    cerebro.proximas_alteracoes = {"index.html": "<title>X</title>\n", "src/main.js": None}
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "mude"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+    ws = logado.post(f"/api/projects/{pid}/diffs/decision-all", json={"status": "descartado"})
+    assert ws.json()["diffs"] == []
+    work = settings.data_dir / "projetos" / pid / "work"
+    assert (work / "index.html").read_text() == "<title>Velho</title>\n"
+    assert (work / "src" / "main.js").read_text() == "console.log('oi')\n"
+
+
+def test_cancelar(logado, settings, cerebro):
+    pid = _importar(logado)
+    cerebro.proximo_status = "rodando"
+    cerebro.proximas_alteracoes = {"index.html": "<title>Nunca</title>\n"}
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "x"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "rodando"
+    assert logado.post(f"/api/runs/{rid}/cancel").status_code == 204
+    run = logado.get(f"/api/runs/{rid}").json()
+    assert run["status"] == "cancelada" and "result" not in run
+    assert cerebro.cancelados == [1]
+    assert logado.get(f"/api/projects/{pid}/workspace").json()["diffs"] == []
+
+
+def test_mensagem_com_execucao_ativa_409(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.proximo_status = "fila"
+    assert logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).status_code == 202
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "b"})
+    assert r.status_code == 409
+    assert len(cerebro.sessoes) == 1
+
+
+def test_sessao_do_cerebro_reusada(logado, cerebro):
+    pid = _importar(logado)
+    for texto in ("a", "b"):
+        rid = logado.post(f"/api/projects/{pid}/messages", json={"content": texto}).json()["runId"]
+        logado.get(f"/api/runs/{rid}")
+    assert len(cerebro.sessoes) == 1
+    assert {m["sessao"] for m in cerebro.mensagens} == {1}
+
+
+def _responder_json(cerebro, dado) -> None:
+    cerebro.proxima_resposta = f"Segue.\n<<<JSON\n{json.dumps(dado)}\nJSON>>>\n"
+
+
+PLANO = {
+    "projectName": "Loja de Bolos",
+    "description": "Catálogo simples",
+    "stack": ["node", "vite"],
+    "steps": ["Criar a página"],
+    "initialFiles": ["index.html"],
+}
+
+
+def test_plano_sem_confirmacao_deixa_projeto_vazio(logado, settings, cerebro):
+    _responder_json(
+        cerebro, [{"id": "p1", "question": "Cores?", "placeholder": "", "suggestedDefault": "azul"}]
+    )
+    r = logado.post("/api/projects/plan/questions", json={"prompt": "uma loja de bolos"})
+    assert r.status_code == 200, r.text
+    assert r.json() == [
+        {"id": "p1", "question": "Cores?", "placeholder": "", "suggestedDefault": "azul"}
+    ]
+    _responder_json(cerebro, PLANO)
+    cerebro.proximas_alteracoes = {"index.html": "nao deveria aparecer"}
+    r = logado.post(
+        "/api/projects/plan", json={"prompt": "uma loja de bolos", "answers": {"p1": "rosa"}}
+    )
+    assert r.json() == PLANO
+    assert all(m["somente_leitura"] for m in cerebro.mensagens)
+    assert logado.get("/api/projects").json() == []
+    for raiz in (settings.data_dir / "projetos").iterdir():
+        assert list((raiz / "work").iterdir()) == []
+
+
+def test_resposta_fora_do_formato_erro_claro(logado, cerebro):
+    cerebro.proxima_resposta = "Não sei responder em JSON."
+    r = logado.post("/api/projects/plan/questions", json={"prompt": "x"})
+    assert r.status_code == 502
+    assert r.json()["error"] == "RESPOSTA_DO_AGENTE_INVALIDA"
+    _responder_json(cerebro, {"projectName": "sem passos"})
+    r = logado.post("/api/projects/plan", json={"prompt": "x", "answers": {}})
+    assert r.json()["error"] == "RESPOSTA_DO_AGENTE_INVALIDA"
+
+
+def test_criar_depois_de_confirmar(logado, settings, cerebro):
+    cerebro.proximas_alteracoes = {"index.html": "<h1>Bolos</h1>\n"}
+    r = logado.post("/api/projects/create", json={"plan": PLANO})
+    assert r.status_code == 202
+    assert cerebro.mensagens[-1]["somente_leitura"] is False
+    run = logado.get(f"/api/runs/{r.json()['runId']}").json()
+    assert run["status"] == "ok"
+    projeto = run["result"]
+    assert projeto["name"] == "Loja de Bolos" and projeto["origin"] == "ia"
+    assert projeto["pendingDiffs"] == 1 and projeto["status"] == "revisao_pendente"
+    assert _git_log(settings, projeto["id"]) == ["Estado inicial"]
+
+
+def test_log_sem_conteudo_da_mensagem(logado, cerebro, caplog):
+    pid = _importar(logado)
+    segredo = "TEXTO-QUE-NAO-PODE-IR-PARA-O-LOG-4242"
+    cerebro.proxima_resposta = "RESPOSTA-QUE-NAO-PODE-IR-PARA-O-LOG"
+    cerebro.proximas_alteracoes = {"index.html": "CONTEUDO-QUE-NAO-PODE-IR-PARA-O-LOG\n"}
+    with caplog.at_level(logging.DEBUG):
+        rid = logado.post(f"/api/projects/{pid}/messages", json={"content": segredo}).json()[
+            "runId"
+        ]
+        logado.get(f"/api/runs/{rid}")
+    assert "/api/projects/{projeto_id}/messages" in caplog.text
+    assert pid in caplog.text
+    for proibido in (segredo, "RESPOSTA-QUE-NAO", "CONTEUDO-QUE-NAO"):
+        assert proibido not in caplog.text
+
+
+def test_atividades_sem_texto_da_mensagem(logado, settings):
+    import sqlite3
+
+    pid = _importar(logado)
+    logado.post(f"/api/projects/{pid}/messages", json={"content": "segredo do usuario"})
+    conn = sqlite3.connect(settings.data_dir / "estudio.db")
+    linhas = conn.execute("SELECT tipo, titulo, detalhe FROM atividades").fetchall()
+    conn.close()
+    assert ("alteracao", "Projeto importado de ZIP", "meu-app.zip") in linhas
+    assert ("conversa", "Mensagem enviada ao agente", "") in linhas
+    assert not any("segredo" in t or "segredo" in d for _, t, d in linhas)
