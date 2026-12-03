@@ -79,8 +79,12 @@ class Cerebro:
             raise
         return int(resp.json()["run_id"])
 
-    def comando(self, sessao_id: int, comando: str) -> int:
-        """Comando do projeto no worker; forma fora da lista volta 400 `COMANDO_RECUSADO`."""
+    def comando(self, sessao_id: int, comando: str) -> tuple[int, bool]:
+        """Comando do projeto no worker: `(run_id, instalacao)`.
+
+        `instalacao` é a palavra do Cérebro sobre o comando usar rede (fonte única: ele é quem
+        interpreta o texto). Forma fora da lista volta 400 `COMANDO_RECUSADO`.
+        """
         try:
             resp = self._req(
                 "POST",
@@ -94,7 +98,8 @@ class Cerebro:
             if exc.status == 400 and exc.codigo != "COMANDO_RECUSADO":
                 raise ErroApi(502, exc.codigo, exc.detalhe) from exc  # erro nosso, não do Dyego
             raise
-        return int(resp.json()["run_id"])
+        corpo = resp.json()
+        return int(corpo["run_id"]), corpo.get("instalacao") is True
 
     def execucao(self, run_id: int) -> dict[str, Any]:
         return self._req("GET", f"/api/estudio/execucoes/{run_id}", repassar=(404, 409)).json()

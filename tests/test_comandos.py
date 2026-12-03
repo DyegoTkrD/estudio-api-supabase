@@ -129,10 +129,10 @@ def test_migration_preserva_execucoes_antigas(tmp_path):
         raise AssertionError("segunda execução ativa aceita")
 
 
-def test_comando_que_demora_expira(logado, cerebro):
+def test_comando_que_demora_fica_ok_em_falha_com_saida_parcial(logado, settings, cerebro):
     pid = _importar(logado)
     cerebro.proximo_status = "rodando"
-    cerebro.proxima_saida = "começando\n"
+    cerebro.proxima_saida = "começando\nmeio"
     rid = _rodar(logado, pid, "npm run lento").json()["runId"]
     run = logado.get(f"/api/runs/{rid}").json()
     assert run["status"] == "rodando" and "result" not in run
@@ -142,10 +142,20 @@ def test_comando_que_demora_expira(logado, cerebro):
 
     cerebro.runs[1]["status"] = "expirada"
     run = logado.get(f"/api/runs/{rid}").json()
-    assert run["status"] == "expirada" and "result" not in run
-    cmd = logado.get(f"/api/projects/{pid}/workspace").json()["commands"][0]
+    # `ok` para o waitRun do front entregar a saída parcial; o CommandRun diz que falhou.
+    assert run["status"] == "ok" and "error" not in run
+    cmd = run["result"]["run"]
     assert cmd["status"] == "falha"
-    assert cmd["output"] == ["começando", "[Estúdio] O comando passou do tempo limite."]
+    assert cmd["output"] == [
+        "começando",
+        "meio",
+        "[Estúdio] O comando passou de 600 s e foi interrompido.",
+    ]
+    assert run["result"]["workspace"]["commands"][0] == cmd
+    linha = _banco(settings).execute("SELECT * FROM execucoes WHERE id = ?", (rid,)).fetchone()
+    assert (linha["status"], linha["codigo_saida"]) == ("ok", None)
+    titulo = _banco(settings).execute("SELECT titulo FROM atividades ORDER BY id DESC").fetchone()
+    assert titulo[0] == "Comando npm run lento: passou do tempo"
 
 
 def test_cancelar_comando(logado, cerebro):
@@ -174,12 +184,53 @@ def test_instalacao_grava_permissao_e_lockfile_volta_como_diff(logado, settings,
     assert [(d["filePath"], d["changeType"], d["status"]) for d in ws["diffs"]] == [
         ("package-lock.json", "adicionado", "pendente")
     ]
-    assert [(p["type"], p["detail"]) for p in ws["permissions"]] == [("rede", "npm ci")]
+    assert [(p["type"], p["detail"]) for p in ws["permissions"]] == [("rede", "npm   ci")]
     assert ws["permissions"][0]["grantedAt"].endswith("Z")
     # Pendente: o resultado do comando não foi commitado (regra 5).
     from test_conversa import _git_log
 
     assert _git_log(settings, pid) == ["Estado inicial"]
+
+
+def test_permissao_vem_do_cerebro_mesmo_com_aspas(logado, settings, cerebro):
+    """`npm "ci"` passa no shlex do Cérebro; o Estúdio grava pelo `instalacao` do 202."""
+    pid = _importar(logado)
+    for comando in ('npm "ci"', "uv sync && pytest -q"):
+        rid = _rodar(logado, pid, comando).json()["runId"]
+        assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+    detalhes = [
+        r[0]
+        for r in _banco(settings).execute(
+            "SELECT detalhe FROM permissoes WHERE tipo = 'rede' ORDER BY id"
+        )
+    ]
+    assert detalhes == ['npm "ci"', "uv sync && pytest -q"]
+
+
+def test_lockfile_em_conflito_com_pendente_mantem_ok_e_codigo(logado, settings, cerebro):
+    pid = _importar(logado)
+    cerebro.proximas_alteracoes = {"package-lock.json": '{"do": "agente"}\n'}
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+
+    cerebro.proximas_alteracoes = {"package-lock.json": '{"do": "npm"}\n'}
+    cerebro.proxima_saida = "added 3 packages"
+    cerebro.proximo_codigo = 0
+    rid = _rodar(logado, pid, "npm install").json()["runId"]
+    run = logado.get(f"/api/runs/{rid}").json()
+    assert run["status"] == "ok" and "error" not in run
+    cmd = run["result"]["run"]
+    assert cmd["status"] == "sucesso"
+    assert cmd["output"][-2:] == [
+        "added 3 packages",
+        "[Estúdio] lockfile não aplicado: há alteração pendente no mesmo arquivo."
+        " Decida as pendentes e rode de novo.",
+    ]
+    assert cmd["output"][0].startswith("[Estúdio] Há alterações pendentes")
+    # A pendente do agente continua intacta.
+    work = settings.data_dir / "projetos" / pid / "work"
+    assert (work / "package-lock.json").read_text() == '{"do": "agente"}\n'
+    assert [d["filePath"] for d in run["result"]["workspace"]["diffs"]] == ["package-lock.json"]
 
 
 def test_comando_comum_nao_grava_permissao(logado, settings, cerebro):
@@ -231,10 +282,24 @@ def test_sessao_apagada_no_cerebro_e_recriada(logado, cerebro):
 
 def test_comando_vazio_ou_grande_400(logado, cerebro):
     pid = _importar(logado)
-    for texto in ("", "   ", "npm test\nrm -rf /", "x" * 501):
+    for texto in ("", "   ", "npm test\nrm -rf /", "x" * 301):
         r = _rodar(logado, pid, texto)
-        assert r.status_code == 400, texto
+        assert (r.status_code, r.json()["error"]) == (400, "ENTRADA_INVALIDA"), texto
+    assert "300 caracteres" in _rodar(logado, pid, "x" * 301).json()["detail"]
     assert cerebro.comandos == []
+    assert logado.get(f"/api/projects/{pid}/workspace").json()["commands"] == []
+    assert _rodar(logado, pid, "npm run " + "x" * 292).status_code == 202  # 300 exatos passa
+
+
+def test_workspace_leva_so_as_ultimas_200_linhas(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.proxima_saida = "".join(f"linha {i}\n" for i in range(250))
+    rid = _rodar(logado, pid, "npm test").json()["runId"]
+    inteira = logado.get(f"/api/runs/{rid}").json()["result"]["run"]["output"]
+    assert len(inteira) == 250 and inteira[0] == "linha 0"
+    lista = logado.get(f"/api/projects/{pid}/workspace").json()["commands"][0]["output"]
+    assert lista[0] == "[Estúdio] … 50 linhas anteriores omitidas"
+    assert lista[1:] == inteira[-200:]
 
 
 def test_saida_truncada_em_1mb(logado, settings, cerebro):

@@ -27,6 +27,7 @@ router = APIRouter(prefix="/api/projects", dependencies=[Depends(sessao)])
 MAX_ARQUIVO_LIDO = 1024 * 1024
 MAX_SAIDA = 1024 * 1024  # bytes da saída de comando guardados (os últimos)
 COMANDOS_NO_WORKSPACE = 20
+LINHAS_NO_WORKSPACE = 200  # por comando; 20 x 1 MB em todo GET /workspace pesaria demais
 
 
 def repo_de(request: Request, projeto_id: str) -> Repo:
@@ -156,7 +157,7 @@ def workspace(request: Request, conn: sqlite3.Connection, projeto_id: str) -> di
         "files": _arvore(caminhos + [c for c, t in mudancas.items() if t == "removido"], mudancas),
         "diffs": pendentes,
         "messages": [mensagem_front(m) for m in mensagens],
-        "commands": [comando_front(c) for c in comandos],
+        "commands": [comando_front(c, LINHAS_NO_WORKSPACE) for c in comandos],
         "permissions": [
             {
                 "id": p["id"],
@@ -169,17 +170,20 @@ def workspace(request: Request, conn: sqlite3.Connection, projeto_id: str) -> di
     }
 
 
-def juntar_saida(aviso: str | None, saida: object) -> str | None:
-    """Aviso do Estúdio (se houver) + os últimos bytes da saída, no total até 1 MB."""
+def juntar_saida(aviso: str | None, saida: object, sufixo: str | None = None) -> str | None:
+    """Aviso e sufixo do Estúdio (se houver) em volta dos últimos bytes da saída: até 1 MB."""
     texto = saida if isinstance(saida, str) else ""
-    if not aviso and not texto:
+    if not aviso and not texto and not sufixo:
         return None
     prefixo = aviso or ""
-    resto = MAX_SAIDA - len(prefixo.encode())
+    final = ""
+    if sufixo:
+        final = ("" if not texto or texto.endswith("\n") else "\n") + sufixo + "\n"
+    resto = MAX_SAIDA - len(prefixo.encode()) - len(final.encode())
     bruto = texto.encode("utf-8", "replace")
     if len(bruto) > resto:
         texto = bruto[-resto:].decode("utf-8", "ignore")
-    return prefixo + texto
+    return prefixo + texto + final
 
 
 def _ms_entre(inicio: str, fim: str | None) -> int:
@@ -187,8 +191,11 @@ def _ms_entre(inicio: str, fim: str | None) -> int:
     return max(0, int((ate - datetime.fromisoformat(inicio)).total_seconds() * 1000))
 
 
-def comando_front(ex: sqlite3.Row) -> dict:
-    """`CommandRun` do front. `sucesso` só com código 0; sem fim ainda, `em_execucao`."""
+def comando_front(ex: sqlite3.Row, max_linhas: int | None = None) -> dict:
+    """`CommandRun` do front. `sucesso` só com código 0; sem fim ainda, `em_execucao`.
+
+    `max_linhas`: na lista do workspace, só o fim da saída; a inteira fica em `/runs/:id`.
+    """
     if ex["status"] in ("fila", "rodando", "finalizando"):
         status = "em_execucao"
     elif ex["status"] == "ok" and ex["codigo_saida"] == 0:
@@ -198,12 +205,13 @@ def comando_front(ex: sqlite3.Row) -> dict:
     saida = (ex["saida"] or "").splitlines()
     if ex["erro"] and ex["status"] != "ok":
         saida.append(f"[Estúdio] {ex['erro']}")
-    elif ex["status"] in ("cancelada", "expirada"):
-        saida.append(
-            "[Estúdio] Execução cancelada."
-            if ex["status"] == "cancelada"
-            else "[Estúdio] O comando passou do tempo limite."
-        )
+    elif ex["status"] == "cancelada":
+        saida.append("[Estúdio] Execução cancelada.")
+    elif ex["status"] == "expirada":  # comando grava `ok`; só por segurança
+        saida.append("[Estúdio] O comando passou do tempo limite.")
+    if max_linhas is not None and len(saida) > max_linhas:
+        omitidas = len(saida) - max_linhas
+        saida = [f"[Estúdio] … {omitidas} linhas anteriores omitidas", *saida[-max_linhas:]]
     return {
         "id": ex["id"],
         "command": ex["comando"] or "",

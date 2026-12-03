@@ -50,9 +50,9 @@ def sessao_cerebro(
     return sid
 
 
-def na_sessao(
-    request: Request, conn: sqlite3.Connection, linha: sqlite3.Row, pedir: Callable[[int], int]
-) -> int:
+def na_sessao[T](
+    request: Request, conn: sqlite3.Connection, linha: sqlite3.Row, pedir: Callable[[int], T]
+) -> T:
     """Faz o pedido na sessão do projeto; se o Cérebro não a conhece mais, uma vez com outra."""
     try:
         return pedir(sessao_cerebro(request, conn, linha))
@@ -234,21 +234,42 @@ def _gravar_fim(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, rem
     atividade(conn, ex["projeto_id"], "execucao", f"Execução do agente: {status}")
 
 
+LOCKFILE_EM_CONFLITO = (
+    "[Estúdio] lockfile não aplicado: há alteração pendente no mesmo arquivo."
+    " Decida as pendentes e rode de novo."
+)
+PASSOU_DO_TEMPO = "[Estúdio] O comando passou de 600 s e foi interrompido."
+
+
 def _gravar_fim_comando(
     request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict
 ) -> None:
-    """Código e saída do comando; lockfile que ele mudou vira diff pendente, como o do agente."""
+    """Código e saída do comando; lockfile que ele mudou vira diff pendente, como o do agente.
+
+    Fim por tempo é `ok` com o CommandRun em `falha`: o `waitRun` do front só entrega o
+    `result` (e a saída parcial) em `ok`. `cancelada` fica como está: foi o Dyego quem pediu.
+    """
     status = remoto["status"]
     erro = remoto.get("erro")
     codigo = remoto.get("codigo")
-    if status == "ok" and remoto.get("tem_resultado"):
+    codigo = codigo if isinstance(codigo, int) and not isinstance(codigo, bool) else None
+    sufixo = None
+    expirou = status == "expirada"
+    if expirou:
+        status, erro, codigo, sufixo = "ok", None, None, PASSOU_DO_TEMPO
+    elif status == "ok" and remoto.get("tem_resultado"):
         try:
             bundle, base = request.app.state.cerebro.resultado(ex["cerebro_run_id"])
             repo_de(request, ex["projeto_id"]).aplicar_resultado(bundle, ex["cerebro_run_id"], base)
+        except ErroApi as exc:
+            log.warning("resultado não aplicado run=%s erro=%s", ex["id"], exc.codigo)
+            if exc.codigo == "CONFLITO_AO_APLICAR":
+                sufixo = LOCKFILE_EM_CONFLITO  # o comando rodou; só o lockfile ficou de fora
+            else:
+                status, erro = "falha", exc.detalhe
         except Exception as exc:
             log.warning("resultado não aplicado run=%s erro=%s", ex["id"], type(exc).__name__)
-            status = "falha"
-            erro = exc.detalhe if isinstance(exc, ErroApi) else "Não deu para aplicar o resultado."
+            status, erro = "falha", "Não deu para aplicar o resultado."
     conn.execute(
         "UPDATE execucoes SET status = ?, fim = ?, erro = ?, codigo_saida = ?, saida = ?"
         " WHERE id = ?",
@@ -256,12 +277,14 @@ def _gravar_fim_comando(
             status,
             agora_iso(),
             erro,
-            codigo if isinstance(codigo, int) else None,
-            juntar_saida(ex["saida"], remoto.get("saida")),
+            codigo,
+            juntar_saida(ex["saida"], remoto.get("saida"), sufixo),
             ex["id"],
         ),
     )
-    if status != "ok":
+    if expirou:
+        desfecho = "passou do tempo"
+    elif status != "ok":
         desfecho = status
     elif codigo == 0:
         desfecho = "sucesso"

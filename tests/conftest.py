@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -117,7 +118,9 @@ class CerebroFalso:
                 "codigo": self.proximo_codigo,
                 "saida": self.proxima_saida,
             }
-            return httpx.Response(202, json={"run_id": rid})
+            return httpx.Response(
+                202, json={"run_id": rid, "instalacao": _instala(corpo["comando"])}
+            )
         if (m := re.search(r"/api/estudio/execucoes/(\d+)", caminho)) and int(
             m[1]
         ) not in self.runs:
@@ -174,6 +177,12 @@ class CerebroFalso:
         saida = self.tmp / f"saida-{rid}.bundle"
         git(base_dir, "bundle", "create", "-q", str(saida), f"refs/heads/run/{rid}")
         return saida.read_bytes(), base
+
+
+def _instala(comando: str) -> bool:
+    """Como o Cérebro decide: pelo argv (shlex), não pelo texto; `<instalação> && <comando>`."""
+    primeiro = shlex.split(comando.split("&&")[0])
+    return primeiro in (["npm", "ci"], ["npm", "install"], ["uv", "sync"])
 
 
 def _assinar(req: httpx.Request) -> None:
