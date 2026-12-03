@@ -278,3 +278,71 @@ def test_atividades_sem_texto_da_mensagem(logado, settings):
     assert ("alteracao", "Projeto importado de ZIP", "meu-app.zip") in linhas
     assert ("conversa", "Mensagem enviada ao agente", "") in linhas
     assert not any("segredo" in t or "segredo" in d for _, t, d in linhas)
+
+
+def _sql(settings, consulta: str, *args) -> list:
+    import sqlite3
+
+    conn = sqlite3.connect(settings.data_dir / "estudio.db")
+    try:
+        linhas = conn.execute(consulta, args).fetchall()
+        conn.commit()
+        return linhas
+    finally:
+        conn.close()
+
+
+def test_pendentes_falhando_nao_deixa_reserva(logado, settings, cerebro, monkeypatch):
+    from estudio_api import diffs
+    from estudio_api.erros import ErroApi
+
+    original = diffs.pendentes
+
+    def quebra(_repo):
+        raise ErroApi(500, "GIT_FALHOU", "Operação git falhou: add.")
+
+    pid = _importar(logado)
+    monkeypatch.setattr(diffs, "pendentes", quebra)
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"})
+    assert r.status_code == 500
+    assert _sql(settings, "SELECT * FROM execucoes") == []
+    monkeypatch.setattr(diffs, "pendentes", original)
+    assert logado.post(f"/api/projects/{pid}/messages", json={"content": "b"}).status_code == 202
+
+
+def _reserva_orfa(logado, settings, cerebro, idade_s: int) -> tuple[str, str]:
+    """Reserva que o processo largou antes de o Cérebro aceitar (morreu no upload)."""
+    from datetime import UTC, datetime, timedelta
+
+    pid = _importar(logado)
+    inicio = (datetime.now(UTC) - timedelta(seconds=idade_s)).isoformat(timespec="seconds")
+    _sql(
+        settings,
+        "INSERT INTO execucoes (id, projeto_id, tipo, status, inicio) VALUES (?, ?, 'agente',"
+        " 'fila', ?)",
+        "orfa",
+        pid,
+        inicio.replace("+00:00", "Z"),
+    )
+    return pid, "orfa"
+
+
+def test_cancelar_reserva_velha_sem_run_id_encerra(logado, settings, cerebro):
+    pid, rid = _reserva_orfa(logado, settings, cerebro, 121)
+    assert logado.post(f"/api/runs/{rid}/cancel").status_code == 204
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "falha"
+    assert logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).status_code == 202
+
+
+def test_cancelar_reserva_nova_sem_run_id_continua_409(logado, settings, cerebro):
+    _, rid = _reserva_orfa(logado, settings, cerebro, 10)
+    r = logado.post(f"/api/runs/{rid}/cancel")
+    assert (r.status_code, r.json()["error"]) == (409, "EXECUCAO_INICIANDO")
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "fila"
+
+
+def test_consulta_de_reserva_velha_sem_run_id_vira_falha(logado, settings, cerebro):
+    pid, rid = _reserva_orfa(logado, settings, cerebro, 121)
+    run = logado.get(f"/api/runs/{rid}").json()
+    assert run["status"] == "falha" and run["error"] == "A execução não chegou ao Cérebro."
+    assert logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).status_code == 202

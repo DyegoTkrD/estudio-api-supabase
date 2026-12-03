@@ -6,6 +6,7 @@ import logging
 import secrets
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ router = APIRouter(prefix="/api", dependencies=[Depends(sessao)])
 TERMINAIS = {"ok", "falha", "cancelada", "expirada"}
 MAX_TEXTO = 32_000  # teto do Cérebro por mensagem
 PERDIDA = {"status": "falha", "erro": "Execução perdida no Cérebro."}
+RESERVA_VELHA = timedelta(seconds=120)
 
 
 class NovaMensagem(BaseModel):
@@ -53,6 +55,22 @@ def reservar_execucao(conn: sqlite3.Connection, projeto_id: str, tipo: str) -> s
     return run_id
 
 
+def _encerrar_reserva_velha(conn: sqlite3.Connection, ex: sqlite3.Row) -> bool:
+    """Reserva que nunca chegou ao Cérebro (processo morreu no meio) vira `falha` após 120 s."""
+    if ex["cerebro_run_id"] is not None or ex["status"] not in ("fila", "rodando"):
+        return False
+    if datetime.now(UTC) - datetime.fromisoformat(ex["inicio"]) < RESERVA_VELHA:
+        return False
+    return (
+        conn.execute(
+            "UPDATE execucoes SET status = 'falha', fim = ?, erro = ?"
+            " WHERE id = ? AND status IN ('fila', 'rodando') AND cerebro_run_id IS NULL",
+            (agora_iso(), "A execução não chegou ao Cérebro.", ex["id"]),
+        ).rowcount
+        == 1
+    )
+
+
 def iniciar_execucao(conn: sqlite3.Connection, run_id: str, turno: Callable[[], int]) -> None:
     """Chama o Cérebro para a execução reservada; se ele não aceita, a reserva vira `falha`."""
     try:
@@ -74,16 +92,18 @@ def enviar_mensagem(
     conn: sqlite3.Connection = Depends(banco),
 ) -> dict:
     linha = linha_projeto(conn, projeto_id)
-    run_id = reservar_execucao(conn, projeto_id, "agente")
     repo = repo_de(request, projeto_id)
-    # O agente parte do aprovado (HEAD): com pendente em work/, o diff dele conflitaria.
-    if diffs.pendentes(repo):
-        conn.execute("DELETE FROM execucoes WHERE id = ?", (run_id,))  # nada foi ao Cérebro
-        raise ErroApi(
-            409,
-            "DECIDA_PENDENTES",
-            "Aceite ou descarte as alterações pendentes antes de pedir outra.",
-        )
+    # Pendentes antes da reserva: se o git falha aqui, não sobra reserva presa. Sob a trava,
+    # nenhum resultado é aplicado entre a checagem e a reserva.
+    with repo.trava:
+        # O agente parte do aprovado (HEAD): com pendente em work/, o diff dele conflitaria.
+        if diffs.pendentes(repo):
+            raise ErroApi(
+                409,
+                "DECIDA_PENDENTES",
+                "Aceite ou descarte as alterações pendentes antes de pedir outra.",
+            )
+        run_id = reservar_execucao(conn, projeto_id, "agente")
     cerebro = request.app.state.cerebro
 
     def turno() -> int:
@@ -178,6 +198,8 @@ def obter_execucao(
     run_id: str, request: Request, conn: sqlite3.Connection = Depends(banco)
 ) -> dict:
     ex = _execucao(conn, run_id)
+    if _encerrar_reserva_velha(conn, ex):
+        ex = _execucao(conn, run_id)
     if ex["status"] in ("fila", "rodando") and ex["cerebro_run_id"] is not None:
         try:
             remoto = request.app.state.cerebro.execucao(ex["cerebro_run_id"])
@@ -223,6 +245,8 @@ def cancelar(run_id: str, request: Request, conn: sqlite3.Connection = Depends(b
     if ex["status"] in TERMINAIS:
         raise ErroApi(409, "EXECUCAO_TERMINADA", "A execução já terminou.")
     if ex["cerebro_run_id"] is None:
+        if _encerrar_reserva_velha(conn, ex):
+            return
         raise ErroApi(409, "EXECUCAO_INICIANDO", "A execução está começando; tente de novo.")
     try:
         request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
