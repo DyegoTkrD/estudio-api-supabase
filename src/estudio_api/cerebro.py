@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
 
 from .erros import ErroApi
 
+log = logging.getLogger("estudio_api")
 TIMEOUT = httpx.Timeout(10.0, read=60.0)
 
 
@@ -99,7 +101,13 @@ class Cerebro:
                 raise ErroApi(502, exc.codigo, exc.detalhe) from exc  # erro nosso, não do Dyego
             raise
         corpo = resp.json()
-        return int(corpo["run_id"]), corpo.get("instalacao") is True
+        instalacao = corpo.get("instalacao")
+        if not isinstance(instalacao, bool):
+            # Cérebro anterior ao campo (implantação fora de ordem): o run já foi enfileirado, então
+            # recusar deixaria execução órfã. Registrar a permissão a mais é o erro barato.
+            log.warning("202 de comando sem instalacao run=%s", corpo.get("run_id"))
+            instalacao = True
+        return int(corpo["run_id"]), instalacao
 
     def execucao(self, run_id: int) -> dict[str, Any]:
         return self._req("GET", f"/api/estudio/execucoes/{run_id}", repassar=(404, 409)).json()

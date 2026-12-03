@@ -207,6 +207,16 @@ def test_permissao_vem_do_cerebro_mesmo_com_aspas(logado, settings, cerebro):
     assert detalhes == ['npm "ci"', "uv sync && pytest -q"]
 
 
+def test_cerebro_sem_campo_instalacao_registra_permissao(logado, settings, cerebro):
+    """Cérebro anterior ao campo: a execução segue e a permissão fica registrada a mais."""
+    cerebro.sem_campo_instalacao = True
+    pid = _importar(logado)
+    rid = _rodar(logado, pid, "npm test").json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+    linhas = _banco(settings).execute("SELECT tipo, detalhe FROM permissoes").fetchall()
+    assert [tuple(r) for r in linhas] == [("rede", "npm test")]
+
+
 def test_lockfile_em_conflito_com_pendente_mantem_ok_e_codigo(logado, settings, cerebro):
     pid = _importar(logado)
     cerebro.proximas_alteracoes = {"package-lock.json": '{"do": "agente"}\n'}

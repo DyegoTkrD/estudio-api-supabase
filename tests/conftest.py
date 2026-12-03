@@ -63,6 +63,7 @@ class CerebroFalso:
     comandos: list[dict] = field(default_factory=list)
     proximo_codigo: int | None = 0
     proxima_saida: str | None = ""
+    sem_campo_instalacao: bool = False
     erro_comando: str | None = None  # código do 400 da rota de comandos
 
     def handler(self, req: httpx.Request) -> httpx.Response:
@@ -118,9 +119,10 @@ class CerebroFalso:
                 "codigo": self.proximo_codigo,
                 "saida": self.proxima_saida,
             }
-            return httpx.Response(
-                202, json={"run_id": rid, "instalacao": _instala(corpo["comando"])}
-            )
+            corpo_202 = {"run_id": rid, "instalacao": _instala(corpo["comando"])}
+            if self.sem_campo_instalacao:  # Cérebro anterior ao campo
+                del corpo_202["instalacao"]
+            return httpx.Response(202, json=corpo_202)
         if (m := re.search(r"/api/estudio/execucoes/(\d+)", caminho)) and int(
             m[1]
         ) not in self.runs:
