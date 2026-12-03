@@ -1,0 +1,37 @@
+[Unit]
+Description=Estúdio API (backend do Estúdio, atrás do repasse do Lovable)
+After=network-online.target secondbrain-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=estudio
+Group=estudio
+EnvironmentFile=/etc/estudio/estudio.env
+Environment=PYTHONPATH=/opt/estudio/app/src
+Environment=HOME=/var/lib/estudio
+WorkingDirectory=/var/lib/estudio
+# Um worker só: as travas de projeto e a varredura do boot são por processo (TASK-0074)
+ExecStart=/opt/estudio/venv/bin/uvicorn estudio_api.app:create_app --factory --host 127.0.0.1 --port 8090 --workers 1 --no-access-log
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/estudio
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+InaccessiblePaths=/opt/secondbrain /root
+MemoryMax=1G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
