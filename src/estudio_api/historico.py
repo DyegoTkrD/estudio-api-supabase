@@ -6,6 +6,7 @@ conteúdo de arquivo: o histórico é índice, não cópia (regra 4).
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import date
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from .db import agora_iso
 from .deps import banco, sessao
 from .erros import ErroApi
+from .projetos import linha_projeto
 
 router = APIRouter(prefix="/api", dependencies=[Depends(sessao)])
 
@@ -26,12 +28,15 @@ def historico(
     project_id: str | None = Query(None, alias="projectId"),
     conn: sqlite3.Connection = Depends(banco),
 ) -> list[dict]:
+    # Só projeto ativo: rascunho de criação não aparece, e atividade de projeto que sumiu também não
+    # (o front tipa projectId e projectName como obrigatórios).
     sql = (
-        "SELECT a.id, a.projeto_id, coalesce(p.nome, '') AS nome, a.tipo, a.titulo, a.detalhe,"
-        " a.ocorrida_em FROM atividades a LEFT JOIN projetos p ON p.id = a.projeto_id"
+        "SELECT a.id, a.projeto_id, p.nome, a.tipo, a.titulo, a.detalhe, a.ocorrida_em"
+        " FROM atividades a JOIN projetos p ON p.id = a.projeto_id AND p.status = 'ativo'"
     )
     args: tuple = ()
-    if project_id:
+    if project_id is not None:
+        linha_projeto(conn, project_id)
         sql += " WHERE a.projeto_id = ?"
         args = (project_id,)
     sql += " ORDER BY a.ocorrida_em DESC, a.id DESC LIMIT ?"
@@ -59,12 +64,13 @@ class NovoRegistro(BaseModel):
     @field_validator("date")
     @classmethod
     def data_valida(cls, valor: str) -> str:
+        # `fromisoformat` sozinho aceita `20261203` e `2026-W49-4`: o formato vem antes.
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", valor):
+            raise ValueError("data inválida (AAAA-MM-DD)")
         try:
             date.fromisoformat(valor)
         except ValueError:
             raise ValueError("data inválida (AAAA-MM-DD)") from None
-        if len(valor) != 10:
-            raise ValueError("data inválida (AAAA-MM-DD)")
         return valor
 
     @field_validator("title")
@@ -74,12 +80,22 @@ class NovoRegistro(BaseModel):
             raise ValueError("informe o título")
         return valor.strip()
 
+    @field_validator("notes")
+    @classmethod
+    def notas_aparadas(cls, valor: str) -> str:
+        return valor.strip()
+
+    @field_validator("projectId")
+    @classmethod
+    def projeto_vazio_e_nenhum(cls, valor: str | None) -> str | None:
+        return valor or None
+
 
 def _registro(r: sqlite3.Row) -> dict:
     out = {"id": str(r["id"]), "date": r["data"], "title": r["titulo"], "notes": r["notas"]}
-    if r["projeto_id"]:
+    if r["projeto_id"] is not None:
         out["projectId"] = r["projeto_id"]
-    if r["projeto_nome"]:
+    if r["projeto_nome"] is not None:
         out["projectName"] = r["projeto_nome"]
     return out
 
@@ -92,18 +108,11 @@ def listar_registros(conn: sqlite3.Connection = Depends(banco)) -> list[dict]:
 
 @router.post("/work-logs", status_code=201)
 def criar_registro(dados: NovoRegistro, conn: sqlite3.Connection = Depends(banco)) -> dict:
-    nome = None
-    if dados.projectId:
-        linha = conn.execute(
-            "SELECT nome FROM projetos WHERE id = ?", (dados.projectId,)
-        ).fetchone()
-        if linha is None:
-            raise ErroApi(404, "PROJETO_NAO_ENCONTRADO", "Projeto não encontrado.")
-        nome = linha["nome"]
+    nome = linha_projeto(conn, dados.projectId)["nome"] if dados.projectId else None
     cur = conn.execute(
         "INSERT INTO registros (data, titulo, projeto_id, projeto_nome, notas, criado_em)"
         " VALUES (?, ?, ?, ?, ?, ?)",
-        (dados.date, dados.title, dados.projectId, nome, dados.notes.strip(), agora_iso()),
+        (dados.date, dados.title, dados.projectId, nome, dados.notes, agora_iso()),
     )
     return _registro(
         conn.execute("SELECT * FROM registros WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -112,7 +121,8 @@ def criar_registro(dados: NovoRegistro, conn: sqlite3.Connection = Depends(banco
 
 @router.delete("/work-logs/{registro_id}", status_code=204)
 def apagar_registro(registro_id: str, conn: sqlite3.Connection = Depends(banco)) -> Response:
-    if not registro_id.isdigit():
+    # isdigit aceita "²", e 20 dígitos estouram o inteiro do SQLite: os dois seriam 500.
+    if not re.fullmatch(r"[0-9]{1,18}", registro_id):
         raise ErroApi(404, "REGISTRO_NAO_ENCONTRADO", "Registro não encontrado.")
     if conn.execute("DELETE FROM registros WHERE id = ?", (int(registro_id),)).rowcount == 0:
         raise ErroApi(404, "REGISTRO_NAO_ENCONTRADO", "Registro não encontrado.")

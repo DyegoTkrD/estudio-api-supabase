@@ -134,7 +134,8 @@ MIGRATIONS: list[str] = [
         criado_em TEXT NOT NULL
     );
     CREATE INDEX registros_data ON registros(data DESC, id DESC);
-    CREATE INDEX atividades_ocorrida ON atividades(ocorrida_em DESC, id DESC);
+    -- Atende o filtro por projeto do histórico e o max(ocorrida_em) do resumo de cada projeto.
+    CREATE INDEX atividades_projeto ON atividades(projeto_id, ocorrida_em DESC, id DESC);
     """,
 ]
 

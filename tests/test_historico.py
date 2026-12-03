@@ -25,9 +25,9 @@ def test_historico_geral_mais_novo_primeiro_e_filtro(logado):
     assert todos[0]["type"] == "exportacao" and todos[0]["projectName"]
     so_p2 = logado.get("/api/history", params={"projectId": p2}).json()
     assert so_p2 and all(e["projectId"] == p2 for e in so_p2)
-    assert set(so_p2[0]) == {
-        "id", "projectId", "projectName", "type", "title", "detail", "occurredAt"
-    }  # fmt: skip
+    chaves = {"id", "projectId", "projectName", "type", "title", "detail", "occurredAt"}
+    assert all(set(e) == chaves and e["projectId"] and e["projectName"] for e in todos)
+    assert logado.get("/api/history", params={"projectId": "nao-existe-000000"}).status_code == 404
 
 
 def test_historico_nao_guarda_texto_da_mensagem(logado, cerebro):
@@ -64,6 +64,10 @@ def test_entrada_invalida(logado):
         {"date": "2026-12-03", "title": "   ", "notes": ""},
         {"date": "2026-12-03", "title": "x" * 201, "notes": ""},
         {"date": "2026-12-03", "title": "x", "notes": "n" * 10_001},
+        {"date": "2026-W49-4", "title": "x", "notes": ""},
+        {"date": "20261203", "title": "x", "notes": ""},
+        {"date": "２０２６-12-03", "title": "x", "notes": ""},
+        {"date": "2026-02-30", "title": "x", "notes": ""},
     ):
         r = logado.post("/api/work-logs", json=corpo)
         assert r.status_code == 400, corpo
@@ -77,7 +81,22 @@ def test_projeto_inexistente_e_apagar_inexistente(logado):
     )
     assert r.status_code == 404
     assert logado.delete("/api/work-logs/999").status_code == 404
-    assert logado.delete("/api/work-logs/abc").status_code == 404
+    for ruim in ("abc", "²", "9" * 20):
+        assert logado.delete(f"/api/work-logs/{ruim}").status_code == 404, ruim
+    r = logado.post(
+        "/api/work-logs", json={"date": "2026-12-03", "title": "x", "notes": "", "projectId": ""}
+    )
+    assert r.status_code == 201 and "projectId" not in r.json()
+
+
+def test_projeto_em_rascunho_nao_entra(logado, settings):
+    pid = _importar(logado)
+    conn = sqlite3.connect(settings.data_dir / "estudio.db")
+    conn.execute("UPDATE projetos SET status = 'rascunho' WHERE id = ?", (pid,))
+    conn.commit()
+    corpo = {"date": "2026-12-03", "title": "x", "notes": "", "projectId": pid}
+    assert logado.post("/api/work-logs", json=corpo).status_code == 404
+    assert all(e["projectId"] != pid for e in logado.get("/api/history").json())
 
 
 def test_registro_sobrevive_ao_projeto(logado, settings):
@@ -87,7 +106,14 @@ def test_registro_sobrevive_ao_projeto(logado, settings):
     ).json()
     conn = sqlite3.connect(settings.data_dir / "estudio.db")
     conn.execute("PRAGMA foreign_keys = ON")
-    for tabela in ("mensagens", "execucoes", "permissoes", "atividades"):
+    # Toda tabela que aponta para projetos, menos registros (o que está em teste).
+    filhas = [
+        nome
+        for (nome,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        if nome != "registros"
+        and any(fk[2] == "projetos" for fk in conn.execute(f"PRAGMA foreign_key_list({nome})"))
+    ]
+    for tabela in [*filhas, "atividades"]:
         conn.execute(f"DELETE FROM {tabela} WHERE projeto_id = ?", (pid,))  # noqa: S608
     conn.execute("DELETE FROM projetos WHERE id = ?", (pid,))
     conn.commit()
