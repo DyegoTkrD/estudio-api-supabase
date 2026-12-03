@@ -73,13 +73,56 @@ def test_nome_com_acento(logado, settings):
 
 def test_registra_atividade(logado, settings):
     pid = _importar(logado)
-    logado.get(f"/api/projects/{pid}/export.zip")
+    r = logado.get(f"/api/projects/{pid}/export.zip")
     conn = sqlite3.connect(settings.data_dir / "estudio.db")
     linhas = conn.execute(
         "SELECT titulo, detalhe FROM atividades WHERE projeto_id = ? AND tipo = 'exportacao'",
         (pid,),
     ).fetchall()
-    assert len(linhas) == 1 and linhas[0][1].endswith(".zip")
+    assert len(linhas) == 1
+    arquivo, tamanho = linhas[0][1].split(" · ")
+    assert arquivo.endswith(".zip") and tamanho == f"{len(r.content)} bytes"
+
+
+def test_gitattributes_do_projeto_nao_tira_nem_reescreve_arquivo(logado, settings):
+    hostil = {
+        "app/.gitattributes": b"* export-ignore\nversao.txt export-subst\n",
+        "app/src/a.js": b"1\n",
+        "app/versao.txt": b"$Format:%H$\n",
+    }
+    pid = _importar(logado, _zip(hostil), "app.zip")
+    r = logado.get(f"/api/projects/{pid}/export.zip")
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        membros = [m for m in zf.namelist() if not m.endswith("/")]
+        dentro = sorted(m.split("/", 1)[1] for m in membros)
+        versao = zf.read(next(m for m in membros if m.endswith("/versao.txt")))
+    assert dentro == _arquivos_do_head(settings, pid)
+    assert versao == b"$Format:%H$\n"
+
+
+def test_archive_que_falha_antes_do_primeiro_byte_vira_500(logado, settings, monkeypatch):
+    from estudio_api import repo as modulo_repo
+
+    pid = _importar(logado)
+    original = modulo_repo.Repo._comando
+
+    def quebrado(self, *args, com_work_tree=True):
+        if args and args[0] == "archive":
+            args = ("archive", "--format=zip", "commit-que-nao-existe")
+        return original(self, *args, com_work_tree=com_work_tree)
+
+    monkeypatch.setattr(modulo_repo.Repo, "_comando", quebrado)
+    r = logado.get(f"/api/projects/{pid}/export.zip")
+    assert r.status_code == 500
+    conn = sqlite3.connect(settings.data_dir / "estudio.db")
+    assert not conn.execute("SELECT 1 FROM atividades WHERE tipo = 'exportacao'").fetchall()
+
+
+def test_slug_corta_antes_do_hifen():
+    from estudio_api.projetos import slug
+
+    assert slug("a" * 59 + " b", 60) == "a" * 59
+    assert slug("!!!", 60) == "projeto"
 
 
 def test_projeto_inexistente(logado):

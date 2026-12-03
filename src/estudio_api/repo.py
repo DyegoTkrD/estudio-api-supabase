@@ -1,7 +1,8 @@
 """Git do projeto com `GIT_DIR` fora da pasta de trabalho.
 
-Sempre `--git-dir`/`--work-tree` explícitos, hooks em /dev/null, sem config global nem de sistema
-e ambiente mínimo: nada que venha do projeto (ou do agente) é executado pelo Estúdio.
+Sempre `--git-dir` explícito (e `--work-tree`, salvo no `archive`, que só lê objetos), hooks em
+/dev/null, sem config global nem de sistema e ambiente mínimo, tudo montado em `Repo._comando`:
+nada que venha do projeto (ou do agente) é executado pelo Estúdio.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import os
 import re
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from .erros import ErroApi
@@ -60,17 +61,20 @@ class Repo:
             "GIT_COMMITTER_EMAIL": EMAIL,
         }
 
+    def _comando(self, *args: str, com_work_tree: bool = True) -> list[str]:
+        base = ["git", "--literal-pathspecs", *CONFIG, f"--git-dir={self.git_dir}"]
+        if com_work_tree:
+            base.append(f"--work-tree={self.work}")
+        return [*base, *args]
+
     def git(self, *args: str, entrada: bytes | None = None) -> bytes:
-        cmd = [
-            "git",
-            "--literal-pathspecs",
-            *CONFIG,
-            f"--git-dir={self.git_dir}",
-            f"--work-tree={self.work}",
-            *args,
-        ]
         proc = subprocess.run(
-            cmd, input=entrada, capture_output=True, env=self._env(), cwd=self.work, timeout=120
+            self._comando(*args),
+            input=entrada,
+            capture_output=True,
+            env=self._env(),
+            cwd=self.work,
+            timeout=120,
         )
         if proc.returncode != 0:
             # stderr fica fora do log e da resposta: pode citar conteúdo do projeto.
@@ -91,34 +95,59 @@ class Repo:
         finally:
             destino.unlink(missing_ok=True)
 
-    def arquivo_zip(self, commit: str, prefixo: str) -> Iterator[bytes]:
-        """`git archive` do commit em ZIP, em pedaços: o projeto pode ter centenas de MB."""
-        proc = subprocess.Popen(
-            [
-                "git",
-                *CONFIG,
-                f"--git-dir={self.git_dir}",
-                "archive",
-                "--format=zip",
-                f"--prefix={prefixo}/",
-                commit,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,  # pode citar conteúdo do projeto
-            env=self._env(),
-            cwd=self.raiz,
+    def arquivo_zip(
+        self, commit: str, prefixo: str, ao_terminar: Callable[[int], None]
+    ) -> Iterator[bytes]:
+        """`git archive` do commit em ZIP, em pedaços: o projeto pode ter centenas de MB.
+
+        Falha antes do primeiro pedaço vira `ErroApi` (quem chama lê o primeiro antes de
+        responder). `ao_terminar(bytes)` só roda quando o arquivo saiu inteiro.
+        """
+        # Atributo da árvore (`.gitattributes` do projeto, entrada não confiável) não decide o
+        # que sai: `export-ignore` tiraria arquivos e `export-subst` reescreveria conteúdo.
+        # `info/attributes` tem precedência sobre os da árvore.
+        info = self.git_dir / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("* -export-ignore -export-subst\n")
+        cmd = self._comando(
+            "archive", "--format=zip", f"--prefix={prefixo}/", commit, com_work_tree=False
         )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # pode citar conteúdo do projeto
+                env=self._env(),
+                cwd=self.raiz,
+            )
+        except OSError as exc:
+            raise ErroApi(500, "GIT_FALHOU", "Operação git falhou: archive.") from exc
         saida = proc.stdout
         if saida is None:  # stdout=PIPE garante; só para o tipo
             raise RuntimeError("git archive sem stdout")
+        total = 0
+        chegou_ao_fim = False
         try:
             while pedaco := saida.read(64 * 1024):
+                total += len(pedaco)
                 yield pedaco
+            chegou_ao_fim = True
         finally:
             saida.close()
-            if proc.wait(timeout=120) != 0:
-                # Cabeçalhos já foram: o cliente recebe um ZIP truncado, que não abre.
-                log.warning("git archive falhou raiz=%s", self.raiz.name)
+            if not chegou_ao_fim:
+                proc.kill()  # cliente desistiu (ou erro no envio): não deixar o git preso no pipe
+            try:
+                codigo = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                codigo = proc.wait()
+        if codigo != 0:
+            if total == 0:
+                raise ErroApi(500, "GIT_FALHOU", "Operação git falhou: archive.")
+            # Cabeçalhos já foram: o cliente recebe um ZIP truncado, que não abre.
+            log.warning("git archive falhou raiz=%s", self.raiz.name)
+            return
+        ao_terminar(total)
 
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").decode().strip()

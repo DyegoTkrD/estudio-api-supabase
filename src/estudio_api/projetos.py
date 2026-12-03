@@ -34,10 +34,14 @@ def repo_de(request: Request, projeto_id: str) -> Repo:
     return Repo(request.app.state.settings.data_dir / "projetos" / projeto_id)
 
 
-def novo_id(nome: str) -> str:
+def slug(nome: str, limite: int) -> str:
+    """ASCII minúsculo com hífens; corta antes do `strip` para não terminar em hífen."""
     base = unicodedata.normalize("NFKD", nome).encode("ascii", "ignore").decode().lower()
-    base = re.sub(r"[^a-z0-9]+", "-", base).strip("-")[:30] or "projeto"
-    return f"{base}-{secrets.token_hex(3)}"
+    return re.sub(r"[^a-z0-9]+", "-", base)[:limite].strip("-") or "projeto"
+
+
+def novo_id(nome: str) -> str:
+    return f"{slug(nome, 30)}-{secrets.token_hex(3)}"
 
 
 def criar_projeto(
