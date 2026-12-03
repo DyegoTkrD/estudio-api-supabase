@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import unicodedata
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -24,6 +25,8 @@ from .repo import Repo
 router = APIRouter(prefix="/api/projects", dependencies=[Depends(sessao)])
 
 MAX_ARQUIVO_LIDO = 1024 * 1024
+MAX_SAIDA = 1024 * 1024  # bytes da saída de comando guardados (os últimos)
+COMANDOS_NO_WORKSPACE = 20
 
 
 def repo_de(request: Request, projeto_id: str) -> Repo:
@@ -139,12 +142,75 @@ def workspace(request: Request, conn: sqlite3.Connection, projeto_id: str) -> di
     mensagens = conn.execute(
         "SELECT * FROM mensagens WHERE projeto_id = ? ORDER BY criado_em, rowid", (projeto_id,)
     ).fetchall()
+    comandos = conn.execute(
+        "SELECT * FROM execucoes WHERE projeto_id = ? AND tipo = 'comando'"
+        " ORDER BY inicio DESC, rowid DESC LIMIT ?",
+        (projeto_id, COMANDOS_NO_WORKSPACE),
+    ).fetchall()
+    permissoes = conn.execute(
+        "SELECT * FROM permissoes WHERE projeto_id = ? ORDER BY concedida_em DESC, id DESC",
+        (projeto_id,),
+    ).fetchall()
     return {
         "project": resumo(request, conn, linha),
         "files": _arvore(caminhos + [c for c, t in mudancas.items() if t == "removido"], mudancas),
         "diffs": pendentes,
         "messages": [mensagem_front(m) for m in mensagens],
-        "commands": [],
+        "commands": [comando_front(c) for c in comandos],
+        "permissions": [
+            {
+                "id": p["id"],
+                "type": p["tipo"],
+                "detail": p["detalhe"],
+                "grantedAt": p["concedida_em"],
+            }
+            for p in permissoes
+        ],
+    }
+
+
+def juntar_saida(aviso: str | None, saida: object) -> str | None:
+    """Aviso do Estúdio (se houver) + os últimos bytes da saída, no total até 1 MB."""
+    texto = saida if isinstance(saida, str) else ""
+    if not aviso and not texto:
+        return None
+    prefixo = aviso or ""
+    resto = MAX_SAIDA - len(prefixo.encode())
+    bruto = texto.encode("utf-8", "replace")
+    if len(bruto) > resto:
+        texto = bruto[-resto:].decode("utf-8", "ignore")
+    return prefixo + texto
+
+
+def _ms_entre(inicio: str, fim: str | None) -> int:
+    ate = datetime.fromisoformat(fim) if fim else datetime.now(UTC)
+    return max(0, int((ate - datetime.fromisoformat(inicio)).total_seconds() * 1000))
+
+
+def comando_front(ex: sqlite3.Row) -> dict:
+    """`CommandRun` do front. `sucesso` só com código 0; sem fim ainda, `em_execucao`."""
+    if ex["status"] in ("fila", "rodando", "finalizando"):
+        status = "em_execucao"
+    elif ex["status"] == "ok" and ex["codigo_saida"] == 0:
+        status = "sucesso"
+    else:
+        status = "falha"
+    saida = (ex["saida"] or "").splitlines()
+    if ex["erro"] and ex["status"] != "ok":
+        saida.append(f"[Estúdio] {ex['erro']}")
+    elif ex["status"] in ("cancelada", "expirada"):
+        saida.append(
+            "[Estúdio] Execução cancelada."
+            if ex["status"] == "cancelada"
+            else "[Estúdio] O comando passou do tempo limite."
+        )
+    return {
+        "id": ex["id"],
+        "command": ex["comando"] or "",
+        "status": status,
+        "startedAt": ex["inicio"],
+        "durationMs": _ms_entre(ex["inicio"], ex["fim"]),
+        "output": saida,
     }
 
 

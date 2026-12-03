@@ -16,7 +16,15 @@ from .cerebro import SessaoInexistente
 from .db import agora_iso, atividade
 from .deps import banco, sessao
 from .erros import ErroApi
-from .projetos import linha_projeto, mensagem_front, repo_de, resumo, workspace
+from .projetos import (
+    comando_front,
+    juntar_saida,
+    linha_projeto,
+    mensagem_front,
+    repo_de,
+    resumo,
+    workspace,
+)
 
 log = logging.getLogger("estudio_api")
 router = APIRouter(prefix="/api", dependencies=[Depends(sessao)])
@@ -42,14 +50,32 @@ def sessao_cerebro(
     return sid
 
 
-def reservar_execucao(conn: sqlite3.Connection, projeto_id: str, tipo: str) -> str:
+def na_sessao(
+    request: Request, conn: sqlite3.Connection, linha: sqlite3.Row, pedir: Callable[[int], int]
+) -> int:
+    """Faz o pedido na sessão do projeto; se o Cérebro não a conhece mais, uma vez com outra."""
+    try:
+        return pedir(sessao_cerebro(request, conn, linha))
+    except SessaoInexistente:
+        # Cérebro reinstalado: a sessão gravada não existe mais.
+        conn.execute("UPDATE projetos SET cerebro_sessao_id = NULL WHERE id = ?", (linha["id"],))
+        return pedir(sessao_cerebro(request, conn, linha, nova=True))
+
+
+def reservar_execucao(
+    conn: sqlite3.Connection,
+    projeto_id: str,
+    tipo: str,
+    comando: str | None = None,
+    saida: str | None = None,
+) -> str:
     """Grava a execução antes de chamar o Cérebro; o índice único barra a segunda ativa."""
     run_id = secrets.token_hex(8)
     try:
         conn.execute(
-            "INSERT INTO execucoes (id, projeto_id, tipo, status, inicio)"
-            " VALUES (?, ?, ?, 'fila', ?)",
-            (run_id, projeto_id, tipo, agora_iso()),
+            "INSERT INTO execucoes (id, projeto_id, tipo, status, inicio, comando, saida)"
+            " VALUES (?, ?, ?, 'fila', ?, ?, ?)",
+            (run_id, projeto_id, tipo, agora_iso(), comando, saida),
         )
     except sqlite3.IntegrityError as exc:
         raise ErroApi(
@@ -111,13 +137,9 @@ def enviar_mensagem(
 
     def turno() -> int:
         cerebro.registrar_projeto(projeto_id, repo.bundle_main())
-        try:
-            return cerebro.enviar(sessao_cerebro(request, conn, linha), dados.content, False)
-        except SessaoInexistente:
-            # Cérebro reinstalado: a sessão gravada não existe mais. Uma tentativa com outra.
-            conn.execute("UPDATE projetos SET cerebro_sessao_id = NULL WHERE id = ?", (projeto_id,))
-            sid = sessao_cerebro(request, conn, linha, nova=True)
-            return cerebro.enviar(sid, dados.content, False)
+        return na_sessao(
+            request, conn, linha, lambda sid: cerebro.enviar(sid, dados.content, False)
+        )
 
     iniciar_execucao(conn, run_id, turno)
     msg_id = secrets.token_hex(8)
@@ -131,16 +153,26 @@ def enviar_mensagem(
     return {"runId": run_id, "userMessage": mensagem_front(m)}
 
 
-def _passos(status: str) -> tuple[list[dict], int]:
-    ordem = ["fila", "rodando", "fim"]
-    # Terminal sem `ok` para antes de "Alterações prontas", sem passo em andamento.
-    feitos = {"fila": 0, "rodando": 1, "ok": 3}.get(status, 2)
-    atual = feitos if status in ("fila", "rodando") else -1
-    rotulos = [
+ROTULOS = {
+    "agente": [
         ("Na fila do Cérebro", "Esperando o worker"),
         ("Agente trabalhando", "O agente lê e altera o projeto"),
         ("Alterações prontas", "Diff pendente de revisão"),
-    ]
+    ],
+    "comando": [
+        ("Na fila do Cérebro", "Esperando o worker"),
+        ("Comando rodando", "No worker, sobre o estado aprovado"),
+        ("Comando terminado", "Saída e código de saída prontos"),
+    ],
+}
+
+
+def _passos(status: str, tipo: str) -> tuple[list[dict], int]:
+    ordem = ["fila", "rodando", "fim"]
+    # Terminal sem `ok` para antes do último passo, sem passo em andamento.
+    feitos = {"fila": 0, "rodando": 1, "ok": 3}.get(status, 2)
+    atual = feitos if status in ("fila", "rodando") else -1
+    rotulos = ROTULOS.get(tipo, ROTULOS["agente"])
     passos = []
     for i, (rotulo, detalhe) in enumerate(rotulos):
         estado = "concluido" if i < feitos else "em_andamento" if i == atual else "aguardando"
@@ -166,6 +198,9 @@ def _finalizar(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remo
 
 def _gravar_fim(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict) -> None:
     """Grava o estado final; em `ok`, aplica o resultado em work/ sem commit (regra 5)."""
+    if ex["tipo"] == "comando":
+        _gravar_fim_comando(request, conn, ex, remoto)
+        return
     status = remoto["status"]
     erro = remoto.get("erro")
     if status == "ok":
@@ -197,6 +232,42 @@ def _gravar_fim(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, rem
         (status, agora_iso(), erro, ex["id"]),
     )
     atividade(conn, ex["projeto_id"], "execucao", f"Execução do agente: {status}")
+
+
+def _gravar_fim_comando(
+    request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict
+) -> None:
+    """Código e saída do comando; lockfile que ele mudou vira diff pendente, como o do agente."""
+    status = remoto["status"]
+    erro = remoto.get("erro")
+    codigo = remoto.get("codigo")
+    if status == "ok" and remoto.get("tem_resultado"):
+        try:
+            bundle, base = request.app.state.cerebro.resultado(ex["cerebro_run_id"])
+            repo_de(request, ex["projeto_id"]).aplicar_resultado(bundle, ex["cerebro_run_id"], base)
+        except Exception as exc:
+            log.warning("resultado não aplicado run=%s erro=%s", ex["id"], type(exc).__name__)
+            status = "falha"
+            erro = exc.detalhe if isinstance(exc, ErroApi) else "Não deu para aplicar o resultado."
+    conn.execute(
+        "UPDATE execucoes SET status = ?, fim = ?, erro = ?, codigo_saida = ?, saida = ?"
+        " WHERE id = ?",
+        (
+            status,
+            agora_iso(),
+            erro,
+            codigo if isinstance(codigo, int) else None,
+            juntar_saida(ex["saida"], remoto.get("saida")),
+            ex["id"],
+        ),
+    )
+    if status != "ok":
+        desfecho = status
+    elif codigo == 0:
+        desfecho = "sucesso"
+    else:
+        desfecho = "falha" if codigo is None else f"falha (código {codigo})"
+    atividade(conn, ex["projeto_id"], "execucao", f"Comando {ex['comando']}: {desfecho}")
 
 
 def _execucao(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
@@ -244,13 +315,19 @@ def obter_execucao(
         ex = _execucao(conn, run_id)
 
     status = "rodando" if ex["status"] == "finalizando" else ex["status"]  # interno
-    passos, percentual = _passos(status)
+    passos, percentual = _passos(status, ex["tipo"])
     estado: dict = {"id": ex["id"], "status": status, "steps": passos, "percent": percentual}
     if ex["erro"]:
         estado["error"] = ex["erro"]
     if ex["status"] == "ok":
         if ex["tipo"] == "criacao":
             estado["result"] = resumo(request, conn, linha_projeto(conn, ex["projeto_id"]))
+        elif ex["tipo"] == "comando":
+            # Terminou com qualquer código: `ok` aqui, sucesso/falha no CommandRun (contrato).
+            estado["result"] = {
+                "run": comando_front(ex),
+                "workspace": workspace(request, conn, ex["projeto_id"]),
+            }
         else:
             resposta = conn.execute(
                 "SELECT * FROM mensagens WHERE run_id = ? AND papel = 'agente'", (run_id,)

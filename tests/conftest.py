@@ -58,6 +58,11 @@ class CerebroFalso:
     erro_cancelar: int | None = None
     perder_runs: bool = False  # o turno é aceito e some (Cérebro reinstalado no meio)
     sessoes_criadas: int = 0
+    # Comandos (PLAN-0002): o que o worker devolve e a recusa da forma.
+    comandos: list[dict] = field(default_factory=list)
+    proximo_codigo: int | None = 0
+    proxima_saida: str | None = ""
+    erro_comando: str | None = None  # código do 400 da rota de comandos
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         caminho = req.url.path
@@ -83,13 +88,34 @@ class CerebroFalso:
             if self.erro_enviar:
                 return httpx.Response(self.erro_enviar, json={"error": "SESSIONERROR"})
             corpo = json.loads(req.content)
-            rid = len(self.mensagens) + 1  # não reusa id de execução apagada
+            rid = self._novo_rid()
             self.mensagens.append({"sessao": int(m[1]), **corpo})
             self.runs[-rid if self.perder_runs else rid] = {
+                "tipo": "agente",
                 "projeto": self.sessoes[int(m[1])],
                 "status": self.proximo_status,
                 "resposta": self.proxima_resposta,
                 "alteracoes": dict(self.proximas_alteracoes),
+            }
+            return httpx.Response(202, json={"run_id": rid})
+        if m := re.fullmatch(r"/api/estudio/sessoes/(\d+)/comandos", caminho):
+            if int(m[1]) not in self.sessoes:
+                return httpx.Response(404, json={"error": "SESSAO_NAO_ENCONTRADA"})
+            if self.erro_comando:
+                return httpx.Response(
+                    400, json={"error": self.erro_comando, "detail": "Aceitos: npm test, ..."}
+                )
+            corpo = json.loads(req.content)
+            rid = self._novo_rid()
+            self.comandos.append({"sessao": int(m[1]), **corpo})
+            self.runs[rid] = {
+                "tipo": "comando",
+                "projeto": self.sessoes[int(m[1])],
+                "status": self.proximo_status,
+                "resposta": None,
+                "alteracoes": dict(self.proximas_alteracoes),
+                "codigo": self.proximo_codigo,
+                "saida": self.proxima_saida,
             }
             return httpx.Response(202, json={"run_id": rid})
         if (m := re.search(r"/api/estudio/execucoes/(\d+)", caminho)) and int(
@@ -106,6 +132,9 @@ class CerebroFalso:
                     "resposta": run["resposta"],
                     "tem_resultado": bool(run["alteracoes"]),
                     "erro": None,
+                    "tipo": run["tipo"],
+                    "codigo": run.get("codigo") if run["status"] == "ok" else None,
+                    "saida": run.get("saida"),
                 },
             )
         if m := re.fullmatch(r"/api/estudio/execucoes/(\d+)/cancelar", caminho):
@@ -120,6 +149,9 @@ class CerebroFalso:
             bundle, base = self._resultado(int(m[1]))
             return httpx.Response(200, content=bundle, headers={"x-base-commit": base})
         return httpx.Response(404, json={"error": "NAO_ENCONTRADO"})
+
+    def _novo_rid(self) -> int:
+        return len(self.mensagens) + len(self.comandos) + 1  # não reusa id apagado
 
     def _resultado(self, rid: int) -> tuple[bytes, str]:
         """Faz o papel do worker: clona o bundle registrado, altera e devolve run/<rid>."""

@@ -87,6 +87,40 @@ MIGRATIONS: list[str] = [
     CREATE UNIQUE INDEX execucoes_uma_ativa ON execucoes(projeto_id)
         WHERE status IN ('fila', 'rodando', 'finalizando');
     """,
+    # PLAN-0002: execução de comando (texto, código de saída e saída truncada em 1 MB) e o
+    # registro de permissões concedidas (instalação usa rede).
+    """
+    CREATE TABLE execucoes_v3 (
+        id TEXT PRIMARY KEY,
+        projeto_id TEXT NOT NULL REFERENCES projetos(id),
+        tipo TEXT NOT NULL CHECK (tipo IN ('agente', 'criacao', 'comando')),
+        cerebro_run_id INTEGER,
+        status TEXT NOT NULL CHECK (status IN
+            ('fila', 'rodando', 'finalizando', 'ok', 'falha', 'cancelada', 'expirada')),
+        inicio TEXT NOT NULL,
+        fim TEXT,
+        erro TEXT,
+        comando TEXT,
+        codigo_saida INTEGER,
+        saida TEXT
+    );
+    INSERT INTO execucoes_v3 (id, projeto_id, tipo, cerebro_run_id, status, inicio, fim, erro)
+        SELECT id, projeto_id, tipo, cerebro_run_id, status, inicio, fim, erro FROM execucoes;
+    DROP TABLE execucoes;
+    ALTER TABLE execucoes_v3 RENAME TO execucoes;
+    CREATE INDEX execucoes_projeto ON execucoes(projeto_id, status);
+    CREATE UNIQUE INDEX execucoes_uma_ativa ON execucoes(projeto_id)
+        WHERE status IN ('fila', 'rodando', 'finalizando');
+    CREATE INDEX execucoes_comandos ON execucoes(projeto_id, inicio) WHERE tipo = 'comando';
+    CREATE TABLE permissoes (
+        id INTEGER PRIMARY KEY,
+        projeto_id TEXT NOT NULL REFERENCES projetos(id),
+        tipo TEXT NOT NULL CHECK (tipo IN ('rede', 'instalacao')),
+        detalhe TEXT NOT NULL DEFAULT '',
+        concedida_em TEXT NOT NULL
+    );
+    CREATE INDEX permissoes_projeto ON permissoes(projeto_id, concedida_em);
+    """,
 ]
 
 
