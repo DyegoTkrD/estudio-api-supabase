@@ -1,0 +1,106 @@
+"""Git do projeto com `GIT_DIR` fora da pasta de trabalho.
+
+Sempre `--git-dir`/`--work-tree` explícitos, hooks em /dev/null, sem config global nem de sistema
+e ambiente mínimo: nada que venha do projeto (ou do agente) é executado pelo Estúdio.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from .erros import ErroApi
+
+AUTOR = "Estúdio"
+EMAIL = "estudio@localhost"
+CONFIG = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.symlinks=false",  # link do agente vira arquivo comum em work/
+    "-c", "core.fsmonitor=false",
+    "-c", "core.autocrlf=false",
+    "-c", "commit.gpgSign=false",
+    "-c", "protocol.allow=never",
+    "-c", "protocol.file.allow=always",
+]  # fmt: skip
+
+
+class Repo:
+    def __init__(self, raiz: Path) -> None:
+        self.raiz = raiz
+        self.work = raiz / "work"
+        self.git_dir = raiz / "git"
+
+    def _env(self) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.raiz),
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": AUTOR,
+            "GIT_AUTHOR_EMAIL": EMAIL,
+            "GIT_COMMITTER_NAME": AUTOR,
+            "GIT_COMMITTER_EMAIL": EMAIL,
+        }
+
+    def git(self, *args: str, entrada: bytes | None = None) -> bytes:
+        cmd = [
+            "git",
+            "--literal-pathspecs",
+            *CONFIG,
+            f"--git-dir={self.git_dir}",
+            f"--work-tree={self.work}",
+            *args,
+        ]
+        proc = subprocess.run(
+            cmd, input=entrada, capture_output=True, env=self._env(), cwd=self.work, timeout=120
+        )
+        if proc.returncode != 0:
+            # stderr fica fora do log e da resposta: pode citar conteúdo do projeto.
+            raise ErroApi(500, "GIT_FALHOU", f"Operação git falhou: {args[0]}.")
+        return proc.stdout
+
+    def iniciar(self) -> None:
+        """`git init` + commit inicial de tudo o que está em work/ (pode ser vazio)."""
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "Estado inicial")
+
+    def bundle_main(self) -> bytes:
+        destino = self.raiz / "main.bundle"
+        try:
+            self.git("bundle", "create", "-q", str(destino), "refs/heads/main")
+            return destino.read_bytes()
+        finally:
+            destino.unlink(missing_ok=True)
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def aplicar_resultado(self, bundle: bytes, cerebro_run_id: int, base: str) -> None:
+        """Aplica em work/ a diferença base..run como alteração pendente (sem commit)."""
+        if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+            raise ErroApi(502, "RESULTADO_INVALIDO", "O Cérebro devolveu um commit base inválido.")
+        arquivo = self.raiz / f"run-{cerebro_run_id}.bundle"
+        ref = f"refs/estudio/run-{cerebro_run_id}"
+        arquivo.write_bytes(bundle)
+        try:
+            self.git(
+                "fetch", "-q", "--no-tags", str(arquivo), f"refs/heads/run/{cerebro_run_id}:{ref}"
+            )
+            patch = self.git("diff", "--binary", "--no-ext-diff", "--no-textconv", base, ref)
+        finally:
+            arquivo.unlink(missing_ok=True)
+        if patch:
+            try:
+                self.git("apply", "--whitespace=nowarn", "-", entrada=patch)
+            except ErroApi as exc:
+                raise ErroApi(
+                    409,
+                    "CONFLITO_AO_APLICAR",
+                    "A alteração do agente conflita com alterações pendentes. Decida as pendentes"
+                    " e peça de novo.",
+                ) from exc
