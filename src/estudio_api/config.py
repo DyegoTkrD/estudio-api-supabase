@@ -13,6 +13,9 @@ class Settings(BaseSettings):
 
     data_dir: Path
     relay_secret: str = Field(min_length=32)
+    # Segredo do gateway do Supabase (PLAN-0012). Os dois valem na janela de troca; o do Lovable
+    # sai quando o corte estiver firme.
+    relay_secret_gateway: str | None = Field(None, min_length=32)
     cerebro_url: HttpUrl
     cerebro_token: str = Field(min_length=16)
     supabase_url: HttpUrl | None = None

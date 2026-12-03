@@ -82,13 +82,9 @@ def create_app(
         query = request.scope.get("query_string", b"").decode("latin-1")
         if query:
             caminho = f"{caminho}?{query}"
-        if not assinatura_valida(
-            settings.relay_secret,
-            request.headers.get("x-estudio-ts"),
-            request.headers.get("x-estudio-sig"),
-            request.method,
-            caminho,
-        ):
+        segredos = [s for s in (settings.relay_secret, settings.relay_secret_gateway) if s]
+        ts, sig = request.headers.get("x-estudio-ts"), request.headers.get("x-estudio-sig")
+        if not any(assinatura_valida(s, ts, sig, request.method, caminho) for s in segredos):
             # 404, não 401: quem chama direto na VPS não descobre que existe algo aqui.
             return Response(status_code=404)
         return await chamar(request)
