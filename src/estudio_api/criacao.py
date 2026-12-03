@@ -9,8 +9,10 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import shutil
 import sqlite3
 import time
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, ValidationError
@@ -34,12 +36,16 @@ class ClarificationQuestion(BaseModel):
     suggestedDefault: str = Field(default="", max_length=1000)  # noqa: N815 (contrato do front)
 
 
+Passo = Annotated[str, Field(max_length=1000)]
+Caminho = Annotated[str, Field(max_length=300)]
+
+
 class ProposedPlan(BaseModel):
     projectName: str = Field(min_length=1, max_length=100)  # noqa: N815
     description: str = Field(max_length=4000)
     stack: list[str] = Field(max_length=30)
-    steps: list[str] = Field(min_length=1, max_length=50)
-    initialFiles: list[str] = Field(max_length=200)  # noqa: N815
+    steps: list[Passo] = Field(min_length=1, max_length=50)
+    initialFiles: list[Caminho] = Field(max_length=200)  # noqa: N815
 
 
 class PedidoPerguntas(BaseModel):
@@ -173,8 +179,10 @@ def criar(
 ) -> dict:
     """Só aqui o agente escreve, num projeto novo e vazio; o resultado fica pendente de revisão."""
     plano_ = dados.plan
+    texto = _limitado(INSTRUCAO_CRIAR + json.dumps(plano_.model_dump(), ensure_ascii=False))
     projeto_id = novo_id(plano_.projectName)
-    criar_projeto(
+    # `rascunho` fica fora da listagem até o Cérebro aceitar o turno.
+    repo = criar_projeto(
         request,
         conn,
         projeto_id,
@@ -182,12 +190,19 @@ def criar(
         "ia",
         descricao=plano_.description,
         stack=plano_.stack,
+        status="rascunho",
     )
     cerebro = request.app.state.cerebro
-    sid = cerebro.criar_sessao(projeto_id, f"Estúdio: {plano_.projectName}")
-    conn.execute("UPDATE projetos SET cerebro_sessao_id = ? WHERE id = ?", (sid, projeto_id))
-    texto = INSTRUCAO_CRIAR + json.dumps(plano_.model_dump(), ensure_ascii=False)
-    run_id = reservar_execucao(conn, projeto_id, "criacao")
-    iniciar_execucao(conn, run_id, lambda: cerebro.enviar(sid, _limitado(texto), False))
+    try:
+        sid = cerebro.criar_sessao(projeto_id, f"Estúdio: {plano_.projectName}")
+        conn.execute("UPDATE projetos SET cerebro_sessao_id = ? WHERE id = ?", (sid, projeto_id))
+        run_id = reservar_execucao(conn, projeto_id, "criacao")
+        iniciar_execucao(conn, run_id, lambda: cerebro.enviar(sid, texto, False))
+        conn.execute("UPDATE projetos SET status = 'ativo' WHERE id = ?", (projeto_id,))
+    except BaseException:
+        conn.execute("DELETE FROM execucoes WHERE projeto_id = ?", (projeto_id,))
+        conn.execute("DELETE FROM projetos WHERE id = ?", (projeto_id,))
+        shutil.rmtree(repo.raiz, ignore_errors=True)
+        raise
     atividade(conn, projeto_id, "conversa", "Projeto criado a partir de plano aprovado")
     return {"runId": run_id}

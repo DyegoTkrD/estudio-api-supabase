@@ -231,6 +231,26 @@ def test_criar_depois_de_confirmar(logado, settings, cerebro):
     assert _git_log(settings, projeto["id"]) == ["Estado inicial"]
 
 
+def test_criar_com_cerebro_falhando_nao_deixa_projeto(logado, settings, cerebro):
+    cerebro.erro_enviar = 500
+    r = logado.post("/api/projects/create", json={"plan": PLANO})
+    assert r.status_code == 502
+    assert logado.get("/api/projects").json() == []
+    assert list((settings.data_dir / "projetos").iterdir()) == []
+
+
+def test_criar_com_plano_grande_demais_nao_cria_nada(logado, settings, cerebro):
+    grande = {**PLANO, "steps": ["x" * 900] * 40}
+    r = logado.post("/api/projects/create", json={"plan": grande})
+    assert (r.status_code, r.json()["error"]) == (400, "TEXTO_GRANDE_DEMAIS")
+    item = {**PLANO, "initialFiles": ["a" * 301]}
+    r = logado.post("/api/projects/create", json={"plan": item})
+    assert (r.status_code, r.json()["error"]) == (400, "ENTRADA_INVALIDA")
+    assert logado.get("/api/projects").json() == []
+    assert list((settings.data_dir / "projetos").iterdir()) == []
+    assert cerebro.bundles == {}
+
+
 def test_log_sem_conteudo_da_mensagem(logado, cerebro, caplog):
     pid = _importar(logado)
     segredo = "TEXTO-QUE-NAO-PODE-IR-PARA-O-LOG-4242"
