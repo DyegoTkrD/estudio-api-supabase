@@ -146,6 +146,16 @@ def test_timeout_do_turno_de_leitura_mantem_504(logado, settings, cerebro):
     assert (r.status_code, r.json()["error"]) == (504, "AGENTE_DEMOROU")
 
 
+def test_mensagem_com_diff_pendente_409(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.proximas_alteracoes = {"index.html": "<title>X</title>\n"}
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "b"})
+    assert (r.status_code, r.json()["error"]) == (409, "DECIDA_PENDENTES")
+    assert len(cerebro.mensagens) == 1
+
+
 def test_mensagem_com_execucao_ativa_409(logado, cerebro):
     pid = _importar(logado)
     cerebro.proximo_status = "fila"

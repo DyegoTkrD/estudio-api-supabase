@@ -10,6 +10,7 @@ import threading
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
+from . import diffs
 from .db import agora_iso, atividade
 from .deps import banco, sessao
 from .erros import ErroApi
@@ -65,9 +66,16 @@ def enviar_mensagem(
 ) -> dict:
     linha = linha_projeto(conn, projeto_id)
     _sem_execucao_ativa(conn, projeto_id)
+    repo = repo_de(request, projeto_id)
+    # O agente parte do aprovado (HEAD): com pendente em work/, o diff dele conflitaria.
+    if diffs.pendentes(repo):
+        raise ErroApi(
+            409,
+            "DECIDA_PENDENTES",
+            "Aceite ou descarte as alterações pendentes antes de pedir outra.",
+        )
     cerebro = request.app.state.cerebro
-    # O agente trabalha sobre o aprovado (HEAD); o Cérebro recebe o estado atual a cada turno.
-    cerebro.registrar_projeto(projeto_id, repo_de(request, projeto_id).bundle_main())
+    cerebro.registrar_projeto(projeto_id, repo.bundle_main())
     sid = sessao_cerebro(request, conn, linha)
     run_id = nova_execucao(conn, projeto_id, "agente", cerebro.enviar(sid, dados.content, False))
     msg_id = secrets.token_hex(8)
