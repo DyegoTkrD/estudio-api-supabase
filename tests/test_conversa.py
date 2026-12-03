@@ -94,6 +94,58 @@ def test_cancelar(logado, settings, cerebro):
     assert logado.get(f"/api/projects/{pid}/workspace").json()["diffs"] == []
 
 
+def test_cancelar_logo_depois_do_fim_e_silencioso(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.proximo_status = "rodando"
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "x"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "rodando"
+    cerebro.runs[1]["status"] = "ok"
+    cerebro.erro_cancelar = 409
+    assert logado.post(f"/api/runs/{rid}/cancel").status_code == 204
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "ok"
+
+
+def test_execucao_perdida_no_cerebro_vira_falha(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.proximo_status = "rodando"
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "x"}).json()["runId"]
+    del cerebro.runs[1]  # Cérebro reinstalado
+    run = logado.get(f"/api/runs/{rid}").json()
+    assert run["status"] == "falha" and run["error"] == "Execução perdida no Cérebro."
+    assert run["percent"] < 100 and run["steps"][-1]["status"] == "aguardando"
+    # O projeto não fica preso: a próxima mensagem passa.
+    rid2 = logado.post(f"/api/projects/{pid}/messages", json={"content": "y"}).json()["runId"]
+    del cerebro.runs[2]
+    assert logado.post(f"/api/runs/{rid2}/cancel").status_code == 204
+    assert logado.get(f"/api/runs/{rid2}").json()["status"] == "falha"
+
+
+def test_erro_qualquer_ao_aplicar_grava_falha_uma_vez(logado, cerebro, monkeypatch):
+    from estudio_api.repo import Repo
+
+    chamadas = []
+
+    def quebra(*_a):
+        chamadas.append(1)
+        raise RuntimeError("disco cheio")
+
+    monkeypatch.setattr(Repo, "aplicar_resultado", quebra)
+    pid = _importar(logado)
+    cerebro.proximas_alteracoes = {"index.html": "x\n"}
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "x"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "falha"
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "falha"
+    assert chamadas == [1]
+
+
+def test_timeout_do_turno_de_leitura_mantem_504(logado, settings, cerebro):
+    settings.espera_agente_s = 0
+    cerebro.proximo_status = "rodando"
+    cerebro.erro_cancelar = 409
+    r = logado.post("/api/projects/plan/questions", json={"prompt": "x"})
+    assert (r.status_code, r.json()["error"]) == (504, "AGENTE_DEMOROU")
+
+
 def test_mensagem_com_execucao_ativa_409(logado, cerebro):
     pid = _importar(logado)
     cerebro.proximo_status = "fila"

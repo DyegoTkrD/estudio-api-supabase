@@ -6,6 +6,7 @@ Perguntas e plano rodam num projeto-rascunho vazio, oculto da listagem, em turno
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -131,7 +132,8 @@ def _turno_leitura(request: Request, conn: sqlite3.Connection, texto: str, nova_
         if estado["status"] in ("falha", "cancelada", "expirada"):
             raise ErroApi(502, "AGENTE_FALHOU", estado.get("erro") or "O agente não concluiu.")
         if time.monotonic() >= limite:
-            cerebro.cancelar(run)
+            with contextlib.suppress(ErroApi):  # o 504 é o que importa ao front
+                cerebro.cancelar(run)
             raise ErroApi(504, "AGENTE_DEMOROU", "O agente demorou demais. Tente de novo.")
         time.sleep(s.intervalo_consulta_s)
 

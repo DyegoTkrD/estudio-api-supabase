@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import sqlite3
 import threading
@@ -14,10 +15,12 @@ from .deps import banco, sessao
 from .erros import ErroApi
 from .projetos import linha_projeto, mensagem_front, repo_de, resumo, workspace
 
+log = logging.getLogger("estudio_api")
 router = APIRouter(prefix="/api", dependencies=[Depends(sessao)])
 
 TERMINAIS = {"ok", "falha", "cancelada", "expirada"}
 MAX_TEXTO = 32_000  # teto do Cérebro por mensagem
+PERDIDA = {"status": "falha", "erro": "Execução perdida no Cérebro."}
 # shortcut: trava de processo único; com mais de um worker do uvicorn, trocar por trava no SQLite
 _aplicando = threading.Lock()
 
@@ -80,7 +83,9 @@ def enviar_mensagem(
 
 def _passos(status: str) -> tuple[list[dict], int]:
     ordem = ["fila", "rodando", "fim"]
-    atual = {"fila": 0, "rodando": 1}.get(status, 3)
+    # Terminal sem `ok` para antes de "Alterações prontas", sem passo em andamento.
+    feitos = {"fila": 0, "rodando": 1, "ok": 3}.get(status, 2)
+    atual = feitos if status in ("fila", "rodando") else -1
     rotulos = [
         ("Na fila do Cérebro", "Esperando o worker"),
         ("Agente trabalhando", "O agente lê e altera o projeto"),
@@ -88,9 +93,9 @@ def _passos(status: str) -> tuple[list[dict], int]:
     ]
     passos = []
     for i, (rotulo, detalhe) in enumerate(rotulos):
-        estado = "concluido" if i < atual else "em_andamento" if i == atual else "aguardando"
+        estado = "concluido" if i < feitos else "em_andamento" if i == atual else "aguardando"
         passos.append({"id": ordem[i], "label": rotulo, "detail": detalhe, "status": estado})
-    return passos, {0: 10, 1: 50}.get(atual, 100)
+    return passos, 100 if status == "ok" else 10 if status == "fila" else 50
 
 
 def _finalizar(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict) -> None:
@@ -105,8 +110,10 @@ def _finalizar(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remo
                 repo_de(request, ex["projeto_id"]).aplicar_resultado(
                     bundle, ex["cerebro_run_id"], base
                 )
-        except ErroApi as exc:
-            status, erro = "falha", exc.detalhe
+        except Exception as exc:  # qualquer falha ao baixar/aplicar encerra; nada é reprocessado
+            log.warning("resultado não aplicado run=%s erro=%s", ex["id"], type(exc).__name__)
+            status = "falha"
+            erro = exc.detalhe if isinstance(exc, ErroApi) else "Não deu para aplicar o resultado."
         else:
             conn.execute(
                 "INSERT INTO mensagens (id, projeto_id, papel, conteudo, criado_em, run_id)"
@@ -139,7 +146,12 @@ def obter_execucao(
 ) -> dict:
     ex = _execucao(conn, run_id)
     if ex["status"] not in TERMINAIS:
-        remoto = request.app.state.cerebro.execucao(ex["cerebro_run_id"])
+        try:
+            remoto = request.app.state.cerebro.execucao(ex["cerebro_run_id"])
+        except ErroApi as exc:
+            if exc.status != 404:
+                raise
+            remoto = PERDIDA  # Cérebro reinstalado ou execução apagada: sem isso, trava o projeto
         with _aplicando:
             ex = _execucao(conn, run_id)  # outra consulta pode ter finalizado enquanto esperava
             if ex["status"] not in TERMINAIS:
@@ -177,7 +189,15 @@ def cancelar(run_id: str, request: Request, conn: sqlite3.Connection = Depends(b
             return
         if ex["status"] in TERMINAIS:
             raise ErroApi(409, "EXECUCAO_TERMINADA", "A execução já terminou.")
-        request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
+        try:
+            request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
+        except ErroApi as exc:
+            if exc.codigo == "JA_TERMINOU":
+                return  # terminou antes do cancelar; a próxima consulta grava o fim
+            if exc.status != 404:
+                raise
+            _finalizar(request, conn, ex, PERDIDA)
+            return
         conn.execute(
             "UPDATE execucoes SET status = 'cancelada', fim = ? WHERE id = ?", (agora_iso(), run_id)
         )

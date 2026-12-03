@@ -92,5 +92,5 @@ def _erro_do_cerebro(resp: httpx.Response) -> ErroApi:
             or "O projeto passa de 25 MB em bundle git, o teto do runtime do Cérebro."
             " Remova binários grandes do ZIP e importe de novo.",
         )
-    status = 404 if resp.status_code == 404 else 502
+    status = resp.status_code if resp.status_code in (404, 409) else 502
     return ErroApi(status, codigo, detalhe or f"O Cérebro respondeu {resp.status_code}.")

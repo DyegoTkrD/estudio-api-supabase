@@ -52,6 +52,9 @@ class CerebroFalso:
     proxima_resposta: str | None = "Feito."
     proximas_alteracoes: dict[str, str | None] = field(default_factory=dict)
     erro_registro: int | None = None
+    erro_enviar: int | None = None
+    # Resposta do cancelar: 409 JA_TERMINOU (terminou antes) ou 404 (execução sumiu).
+    erro_cancelar: int | None = None
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         caminho = req.url.path
@@ -70,8 +73,10 @@ class CerebroFalso:
             self.sessoes[sid] = json.loads(req.content)["projeto_id"]
             return httpx.Response(201, json={"sessao_id": sid})
         if m := re.fullmatch(r"/api/estudio/sessoes/(\d+)/mensagens", caminho):
+            if self.erro_enviar:
+                return httpx.Response(self.erro_enviar, json={"error": "SESSIONERROR"})
             corpo = json.loads(req.content)
-            rid = len(self.runs) + 1
+            rid = len(self.mensagens) + 1  # não reusa id de execução apagada
             self.mensagens.append({"sessao": int(m[1]), **corpo})
             self.runs[rid] = {
                 "projeto": self.sessoes[int(m[1])],
@@ -80,6 +85,10 @@ class CerebroFalso:
                 "alteracoes": dict(self.proximas_alteracoes),
             }
             return httpx.Response(202, json={"run_id": rid})
+        if (m := re.search(r"/api/estudio/execucoes/(\d+)", caminho)) and int(
+            m[1]
+        ) not in self.runs:
+            return httpx.Response(404, json={"error": "EXECUCAO_NAO_ENCONTRADA"})
         if m := re.fullmatch(r"/api/estudio/execucoes/(\d+)", caminho):
             run = self.runs[int(m[1])]
             return httpx.Response(
@@ -93,6 +102,10 @@ class CerebroFalso:
                 },
             )
         if m := re.fullmatch(r"/api/estudio/execucoes/(\d+)/cancelar", caminho):
+            if self.erro_cancelar == 409:
+                return httpx.Response(409, json={"error": "JA_TERMINOU", "detail": "já terminou"})
+            if self.erro_cancelar:
+                return httpx.Response(self.erro_cancelar, json={"error": "X"})
             self.cancelados.append(int(m[1]))
             self.runs[int(m[1])]["status"] = "cancelada"
             return httpx.Response(204)
