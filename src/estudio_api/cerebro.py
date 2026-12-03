@@ -1,0 +1,96 @@
+"""Cliente das rotas `/api/estudio/*` do Cérebro (contrato no Log do PLAN-0001) e do `/api/eu`."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from .erros import ErroApi
+
+TIMEOUT = httpx.Timeout(10.0, read=60.0)
+
+
+class Cerebro:
+    def __init__(self, base_url: str, token: str, transport: httpx.BaseTransport | None = None):
+        self._http = httpx.Client(
+            base_url=base_url.rstrip("/"), timeout=TIMEOUT, transport=transport
+        )
+        self._auth = {"authorization": f"Bearer {token}"}
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _req(self, metodo: str, caminho: str, **kw: Any) -> httpx.Response:
+        try:
+            headers = {**self._auth, **kw.pop("headers", {})}
+            resp = self._http.request(metodo, caminho, headers=headers, **kw)
+        except httpx.HTTPError as exc:
+            raise ErroApi(502, "CEREBRO_INDISPONIVEL", "O Cérebro não respondeu.") from exc
+        if resp.status_code >= 400:
+            raise _erro_do_cerebro(resp)
+        return resp
+
+    def login_valido(self, usuario: str, senha: str) -> bool:
+        """Confere usuário e senha no `/api/eu` do Cérebro. Não usa o token de serviço."""
+        try:
+            resp = self._http.get("/api/eu", auth=(usuario, senha))
+        except httpx.HTTPError as exc:
+            raise ErroApi(502, "CEREBRO_INDISPONIVEL", "O Cérebro não respondeu.") from exc
+        if resp.status_code == 200:
+            return True
+        if resp.status_code in (401, 403):
+            return False
+        raise ErroApi(502, "CEREBRO_ERRO", f"O Cérebro respondeu {resp.status_code} no login.")
+
+    def registrar_projeto(self, projeto_id: str, bundle: bytes) -> str:
+        resp = self._req(
+            "PUT",
+            f"/api/estudio/projetos/{projeto_id}",
+            content=bundle,
+            headers={"content-type": "application/octet-stream"},
+        )
+        return resp.json()["head"]
+
+    def criar_sessao(self, projeto_id: str, titulo: str) -> int:
+        resp = self._req(
+            "POST", "/api/estudio/sessoes", json={"projeto_id": projeto_id, "titulo": titulo}
+        )
+        return int(resp.json()["sessao_id"])
+
+    def enviar(self, sessao_id: int, texto: str, somente_leitura: bool) -> int:
+        resp = self._req(
+            "POST",
+            f"/api/estudio/sessoes/{sessao_id}/mensagens",
+            json={"texto": texto, "somente_leitura": somente_leitura},
+        )
+        return int(resp.json()["run_id"])
+
+    def execucao(self, run_id: int) -> dict[str, Any]:
+        return self._req("GET", f"/api/estudio/execucoes/{run_id}").json()
+
+    def cancelar(self, run_id: int) -> None:
+        self._req("POST", f"/api/estudio/execucoes/{run_id}/cancelar")
+
+    def resultado(self, run_id: int) -> tuple[bytes, str]:
+        """Bundle com `refs/heads/run/<rid>` e o commit base em que o agente trabalhou."""
+        resp = self._req("GET", f"/api/estudio/execucoes/{run_id}/resultado")
+        return resp.content, resp.headers["x-base-commit"]
+
+
+def _erro_do_cerebro(resp: httpx.Response) -> ErroApi:
+    try:
+        corpo = resp.json()
+        codigo, detalhe = str(corpo["error"]), str(corpo.get("detail", ""))
+    except (ValueError, KeyError, TypeError):
+        codigo, detalhe = "CEREBRO_ERRO", ""
+    if resp.status_code == 413:
+        return ErroApi(
+            413,
+            "PROJETO_GRANDE_DEMAIS",
+            detalhe
+            or "O projeto passa de 25 MB em bundle git, o teto do runtime do Cérebro."
+            " Remova binários grandes do ZIP e importe de novo.",
+        )
+    status = 404 if resp.status_code == 404 else 502
+    return ErroApi(status, codigo, detalhe or f"O Cérebro respondeu {resp.status_code}.")
