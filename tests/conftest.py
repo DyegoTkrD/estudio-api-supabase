@@ -53,6 +53,7 @@ class CerebroFalso:
     proximas_alteracoes: dict[str, str | None] = field(default_factory=dict)
     erro_registro: int | None = None
     erro_enviar: int | None = None
+    atraso_enviar: float = 0.0  # alarga a janela de corrida nos testes de concorrência
     # Resposta do cancelar: 409 JA_TERMINOU (terminou antes) ou 404 (execução sumiu).
     erro_cancelar: int | None = None
 
@@ -73,6 +74,7 @@ class CerebroFalso:
             self.sessoes[sid] = json.loads(req.content)["projeto_id"]
             return httpx.Response(201, json={"sessao_id": sid})
         if m := re.fullmatch(r"/api/estudio/sessoes/(\d+)/mensagens", caminho):
+            time.sleep(self.atraso_enviar)
             if self.erro_enviar:
                 return httpx.Response(self.erro_enviar, json={"error": "SESSIONERROR"})
             corpo = json.loads(req.content)

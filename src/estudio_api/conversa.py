@@ -6,6 +6,7 @@ import logging
 import secrets
 import sqlite3
 import threading
+from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -39,22 +40,33 @@ def sessao_cerebro(request: Request, conn: sqlite3.Connection, linha: sqlite3.Ro
     return sid
 
 
-def nova_execucao(conn: sqlite3.Connection, projeto_id: str, tipo: str, cerebro_run_id: int) -> str:
+def reservar_execucao(conn: sqlite3.Connection, projeto_id: str, tipo: str) -> str:
+    """Grava a execução antes de chamar o Cérebro; o índice único barra a segunda ativa."""
     run_id = secrets.token_hex(8)
-    conn.execute(
-        "INSERT INTO execucoes (id, projeto_id, tipo, cerebro_run_id, status, inicio)"
-        " VALUES (?, ?, ?, ?, 'fila', ?)",
-        (run_id, projeto_id, tipo, cerebro_run_id, agora_iso()),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO execucoes (id, projeto_id, tipo, status, inicio)"
+            " VALUES (?, ?, ?, 'fila', ?)",
+            (run_id, projeto_id, tipo, agora_iso()),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ErroApi(
+            409, "EXECUCAO_EM_ANDAMENTO", "Espere a execução atual terminar ou cancele."
+        ) from exc
     return run_id
 
 
-def _sem_execucao_ativa(conn: sqlite3.Connection, projeto_id: str) -> None:
-    if conn.execute(
-        "SELECT 1 FROM execucoes WHERE projeto_id = ? AND status IN ('fila', 'rodando')",
-        (projeto_id,),
-    ).fetchone():
-        raise ErroApi(409, "EXECUCAO_EM_ANDAMENTO", "Espere a execução atual terminar ou cancele.")
+def iniciar_execucao(conn: sqlite3.Connection, run_id: str, turno: Callable[[], int]) -> None:
+    """Chama o Cérebro para a execução reservada; se ele não aceita, a reserva vira `falha`."""
+    try:
+        cerebro_run_id = turno()
+    except BaseException:
+        conn.execute(
+            "UPDATE execucoes SET status = 'falha', fim = ?, erro = ? WHERE id = ?",
+            (agora_iso(), "O Cérebro não aceitou o pedido.", run_id),
+        )
+        raise
+    conn.execute("UPDATE execucoes SET cerebro_run_id = ? WHERE id = ?", (cerebro_run_id, run_id))
 
 
 @router.post("/projects/{projeto_id}/messages", status_code=202)
@@ -65,19 +77,23 @@ def enviar_mensagem(
     conn: sqlite3.Connection = Depends(banco),
 ) -> dict:
     linha = linha_projeto(conn, projeto_id)
-    _sem_execucao_ativa(conn, projeto_id)
+    run_id = reservar_execucao(conn, projeto_id, "agente")
     repo = repo_de(request, projeto_id)
     # O agente parte do aprovado (HEAD): com pendente em work/, o diff dele conflitaria.
     if diffs.pendentes(repo):
+        conn.execute("DELETE FROM execucoes WHERE id = ?", (run_id,))  # nada foi ao Cérebro
         raise ErroApi(
             409,
             "DECIDA_PENDENTES",
             "Aceite ou descarte as alterações pendentes antes de pedir outra.",
         )
     cerebro = request.app.state.cerebro
-    cerebro.registrar_projeto(projeto_id, repo.bundle_main())
-    sid = sessao_cerebro(request, conn, linha)
-    run_id = nova_execucao(conn, projeto_id, "agente", cerebro.enviar(sid, dados.content, False))
+
+    def turno() -> int:
+        cerebro.registrar_projeto(projeto_id, repo.bundle_main())
+        return cerebro.enviar(sessao_cerebro(request, conn, linha), dados.content, False)
+
+    iniciar_execucao(conn, run_id, turno)
     msg_id = secrets.token_hex(8)
     conn.execute(
         "INSERT INTO mensagens (id, projeto_id, papel, conteudo, criado_em, run_id)"
@@ -153,7 +169,7 @@ def obter_execucao(
     run_id: str, request: Request, conn: sqlite3.Connection = Depends(banco)
 ) -> dict:
     ex = _execucao(conn, run_id)
-    if ex["status"] not in TERMINAIS:
+    if ex["status"] not in TERMINAIS and ex["cerebro_run_id"] is not None:
         try:
             remoto = request.app.state.cerebro.execucao(ex["cerebro_run_id"])
         except ErroApi as exc:
@@ -197,6 +213,8 @@ def cancelar(run_id: str, request: Request, conn: sqlite3.Connection = Depends(b
             return
         if ex["status"] in TERMINAIS:
             raise ErroApi(409, "EXECUCAO_TERMINADA", "A execução já terminou.")
+        if ex["cerebro_run_id"] is None:
+            raise ErroApi(409, "EXECUCAO_INICIANDO", "A execução está começando; tente de novo.")
         try:
             request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
         except ErroApi as exc:

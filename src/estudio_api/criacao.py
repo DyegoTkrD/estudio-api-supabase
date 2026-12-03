@@ -15,7 +15,7 @@ import time
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, ValidationError
 
-from .conversa import MAX_TEXTO, nova_execucao
+from .conversa import MAX_TEXTO, iniciar_execucao, reservar_execucao
 from .db import atividade
 from .deps import banco, sessao
 from .erros import ErroApi
@@ -187,8 +187,7 @@ def criar(
     sid = cerebro.criar_sessao(projeto_id, f"Estúdio: {plano_.projectName}")
     conn.execute("UPDATE projetos SET cerebro_sessao_id = ? WHERE id = ?", (sid, projeto_id))
     texto = INSTRUCAO_CRIAR + json.dumps(plano_.model_dump(), ensure_ascii=False)
-    run_id = nova_execucao(
-        conn, projeto_id, "criacao", cerebro.enviar(sid, _limitado(texto), False)
-    )
+    run_id = reservar_execucao(conn, projeto_id, "criacao")
+    iniciar_execucao(conn, run_id, lambda: cerebro.enviar(sid, _limitado(texto), False))
     atividade(conn, projeto_id, "conversa", "Projeto criado a partir de plano aprovado")
     return {"runId": run_id}

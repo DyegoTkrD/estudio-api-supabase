@@ -119,6 +119,26 @@ def test_migrations_idempotentes(tmp_path):
     assert migrar(banco) == len(MIGRATIONS)
 
 
+def test_migration_2_preserva_execucoes_e_deixa_uma_ativa(tmp_path):
+    import sqlite3
+
+    banco = tmp_path / "x.db"
+    conn = sqlite3.connect(banco)
+    conn.executescript(f"{MIGRATIONS[0]}; PRAGMA user_version = 1;")
+    conn.execute("INSERT INTO projetos VALUES ('p', 'P', '', '[]', 'zip', 'ativo', NULL, 't', 't')")
+    for rid, status in (("a", "ok"), ("b", "fila"), ("c", "rodando")):
+        conn.execute(
+            "INSERT INTO execucoes VALUES (?, 'p', 'agente', 1, ?, 't', NULL, NULL)", (rid, status)
+        )
+    conn.commit()
+    conn.close()
+    assert migrar(banco) == len(MIGRATIONS)
+    conn = sqlite3.connect(banco)
+    linhas = conn.execute("SELECT id, status FROM execucoes ORDER BY id").fetchall()
+    conn.close()
+    assert linhas == [("a", "ok"), ("b", "falha"), ("c", "rodando")]
+
+
 def test_config_faltando_derruba_no_boot(monkeypatch):
     import pytest
     from pydantic import ValidationError

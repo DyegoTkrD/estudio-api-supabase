@@ -61,6 +61,32 @@ MIGRATIONS: list[str] = [
     CREATE INDEX mensagens_projeto ON mensagens(projeto_id, criado_em);
     CREATE INDEX execucoes_projeto ON execucoes(projeto_id, status);
     """,
+    # Reserva antes de chamar o Cérebro (cerebro_run_id nulo até ele aceitar), no máximo uma
+    # execução ativa por projeto e `finalizando` (interno: quem aplica o resultado).
+    """
+    CREATE TABLE execucoes_v2 (
+        id TEXT PRIMARY KEY,
+        projeto_id TEXT NOT NULL REFERENCES projetos(id),
+        tipo TEXT NOT NULL CHECK (tipo IN ('agente', 'criacao')),
+        cerebro_run_id INTEGER,
+        status TEXT NOT NULL CHECK (status IN
+            ('fila', 'rodando', 'finalizando', 'ok', 'falha', 'cancelada', 'expirada')),
+        inicio TEXT NOT NULL,
+        fim TEXT,
+        erro TEXT
+    );
+    INSERT INTO execucoes_v2 SELECT id, projeto_id, tipo, cerebro_run_id, status, inicio, fim, erro
+        FROM execucoes;
+    UPDATE execucoes_v2 SET status = 'falha', erro = 'Execução duplicada.'
+        WHERE status IN ('fila', 'rodando') AND rowid NOT IN (
+            SELECT max(rowid) FROM execucoes_v2
+            WHERE status IN ('fila', 'rodando') GROUP BY projeto_id);
+    DROP TABLE execucoes;
+    ALTER TABLE execucoes_v2 RENAME TO execucoes;
+    CREATE INDEX execucoes_projeto ON execucoes(projeto_id, status);
+    CREATE UNIQUE INDEX execucoes_uma_ativa ON execucoes(projeto_id)
+        WHERE status IN ('fila', 'rodando', 'finalizando');
+    """,
 ]
 
 
