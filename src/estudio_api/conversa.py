@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import secrets
 import sqlite3
-import threading
 from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Request
@@ -23,8 +22,6 @@ router = APIRouter(prefix="/api", dependencies=[Depends(sessao)])
 TERMINAIS = {"ok", "falha", "cancelada", "expirada"}
 MAX_TEXTO = 32_000  # teto do Cérebro por mensagem
 PERDIDA = {"status": "falha", "erro": "Execução perdida no Cérebro."}
-# shortcut: trava de processo único; com mais de um worker do uvicorn, trocar por trava no SQLite
-_aplicando = threading.Lock()
 
 
 class NovaMensagem(BaseModel):
@@ -164,31 +161,44 @@ def _execucao(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     return ex
 
 
+def _reivindicar(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Só uma requisição finaliza: quem passa a linha de ativa para `finalizando`."""
+    return (
+        conn.execute(
+            "UPDATE execucoes SET status = 'finalizando'"
+            " WHERE id = ? AND status IN ('fila', 'rodando')",
+            (run_id,),
+        ).rowcount
+        == 1
+    )
+
+
 @router.get("/runs/{run_id}")
 def obter_execucao(
     run_id: str, request: Request, conn: sqlite3.Connection = Depends(banco)
 ) -> dict:
     ex = _execucao(conn, run_id)
-    if ex["status"] not in TERMINAIS and ex["cerebro_run_id"] is not None:
+    if ex["status"] in ("fila", "rodando") and ex["cerebro_run_id"] is not None:
         try:
             remoto = request.app.state.cerebro.execucao(ex["cerebro_run_id"])
         except ErroApi as exc:
             if exc.status != 404:
                 raise
             remoto = PERDIDA  # Cérebro reinstalado ou execução apagada: sem isso, trava o projeto
-        with _aplicando:
-            ex = _execucao(conn, run_id)  # outra consulta pode ter finalizado enquanto esperava
-            if ex["status"] not in TERMINAIS:
-                if remoto["status"] in TERMINAIS:
-                    _finalizar(request, conn, ex, remoto)
-                elif remoto["status"] != ex["status"]:
-                    conn.execute(
-                        "UPDATE execucoes SET status = ? WHERE id = ?", (remoto["status"], run_id)
-                    )
+        if remoto["status"] in TERMINAIS:
+            if _reivindicar(conn, run_id):
+                _finalizar(request, conn, ex, remoto)
+        elif remoto["status"] != ex["status"]:
+            conn.execute(
+                # `finalizando` já tem dono; não volta a ativa.
+                "UPDATE execucoes SET status = ? WHERE id = ? AND status IN ('fila', 'rodando')",
+                (remoto["status"], run_id),
+            )
         ex = _execucao(conn, run_id)
 
-    passos, percentual = _passos(ex["status"])
-    estado: dict = {"id": ex["id"], "status": ex["status"], "steps": passos, "percent": percentual}
+    status = "rodando" if ex["status"] == "finalizando" else ex["status"]  # interno
+    passos, percentual = _passos(status)
+    estado: dict = {"id": ex["id"], "status": status, "steps": passos, "percent": percentual}
     if ex["erro"]:
         estado["error"] = ex["erro"]
     if ex["status"] == "ok":
@@ -207,24 +217,26 @@ def obter_execucao(
 
 @router.post("/runs/{run_id}/cancel", status_code=204)
 def cancelar(run_id: str, request: Request, conn: sqlite3.Connection = Depends(banco)) -> None:
-    with _aplicando:
-        ex = _execucao(conn, run_id)
-        if ex["status"] == "cancelada":
-            return
-        if ex["status"] in TERMINAIS:
-            raise ErroApi(409, "EXECUCAO_TERMINADA", "A execução já terminou.")
-        if ex["cerebro_run_id"] is None:
-            raise ErroApi(409, "EXECUCAO_INICIANDO", "A execução está começando; tente de novo.")
-        try:
-            request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
-        except ErroApi as exc:
-            if exc.codigo == "JA_TERMINOU":
-                return  # terminou antes do cancelar; a próxima consulta grava o fim
-            if exc.status != 404:
-                raise
+    ex = _execucao(conn, run_id)
+    if ex["status"] in ("cancelada", "finalizando"):
+        return  # finalizando: terminou antes do cancelar, como o JA_TERMINOU
+    if ex["status"] in TERMINAIS:
+        raise ErroApi(409, "EXECUCAO_TERMINADA", "A execução já terminou.")
+    if ex["cerebro_run_id"] is None:
+        raise ErroApi(409, "EXECUCAO_INICIANDO", "A execução está começando; tente de novo.")
+    try:
+        request.app.state.cerebro.cancelar(ex["cerebro_run_id"])
+    except ErroApi as exc:
+        if exc.codigo == "JA_TERMINOU":
+            return  # terminou antes do cancelar; a próxima consulta grava o fim
+        if exc.status != 404:
+            raise
+        if _reivindicar(conn, run_id):
             _finalizar(request, conn, ex, PERDIDA)
-            return
-        conn.execute(
-            "UPDATE execucoes SET status = 'cancelada', fim = ? WHERE id = ?", (agora_iso(), run_id)
-        )
+        return
+    if conn.execute(
+        "UPDATE execucoes SET status = 'cancelada', fim = ?"
+        " WHERE id = ? AND status IN ('fila', 'rodando')",
+        (agora_iso(), run_id),
+    ).rowcount:
         atividade(conn, ex["projeto_id"], "execucao", "Execução cancelada")

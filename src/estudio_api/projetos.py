@@ -80,7 +80,8 @@ def resumo(request: Request, conn: sqlite3.Connection, linha: sqlite3.Row) -> di
     """`ProjectSummary` do front."""
     pendentes = len(diffs.pendentes(repo_de(request, linha["id"])))
     rodando = conn.execute(
-        "SELECT 1 FROM execucoes WHERE projeto_id = ? AND status IN ('fila', 'rodando')",
+        "SELECT 1 FROM execucoes WHERE projeto_id = ?"
+        " AND status IN ('fila', 'rodando', 'finalizando')",
         (linha["id"],),
     ).fetchone()
     ultima = conn.execute(
@@ -247,9 +248,10 @@ def decidir_todos(
 ) -> dict:
     linha_projeto(conn, projeto_id)
     repo = repo_de(request, projeto_id)
-    for d in diffs.pendentes(repo):
-        diffs.decidir(repo, d["filePath"], d["changeType"], dados.status)
-        _registrar_decisao(conn, projeto_id, d, dados.status)
+    with repo.trava:
+        for d in diffs.pendentes(repo):
+            diffs.decidir(repo, d["filePath"], d["changeType"], dados.status)
+            _registrar_decisao(conn, projeto_id, d, dados.status)
     return workspace(request, conn, projeto_id)
 
 
@@ -263,7 +265,8 @@ def decidir_um(
 ) -> dict:
     linha_projeto(conn, projeto_id)
     repo = repo_de(request, projeto_id)
-    d = diffs.achar(repo, diff_id)
-    diffs.decidir(repo, d["filePath"], d["changeType"], dados.status)
+    with repo.trava:
+        d = diffs.achar(repo, diff_id)
+        diffs.decidir(repo, d["filePath"], d["changeType"], dados.status)
     _registrar_decisao(conn, projeto_id, d, dados.status)
     return workspace(request, conn, projeto_id)

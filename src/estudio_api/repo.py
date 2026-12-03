@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 from .erros import ErroApi
@@ -26,11 +27,20 @@ CONFIG = [
 ]  # fmt: skip
 
 
+# shortcut: travas do processo; com mais de um worker do uvicorn, trocar por trava em arquivo
+_travas: dict[Path, threading.RLock] = {}
+_travas_guarda = threading.Lock()
+
+
 class Repo:
     def __init__(self, raiz: Path) -> None:
         self.raiz = raiz
         self.work = raiz / "work"
         self.git_dir = raiz / "git"
+        with _travas_guarda:
+            # Uma por projeto, em volta de tudo que escreve no índice. RLock: decidir chama
+            # pendentes já com a trava.
+            self.trava = _travas.setdefault(raiz, threading.RLock())
 
     def _env(self) -> dict[str, str]:
         return {
@@ -84,6 +94,10 @@ class Repo:
         """Aplica em work/ a diferença base..run como alteração pendente (sem commit)."""
         if not re.fullmatch(r"[0-9a-f]{40,64}", base):
             raise ErroApi(502, "RESULTADO_INVALIDO", "O Cérebro devolveu um commit base inválido.")
+        with self.trava:
+            self._aplicar(bundle, cerebro_run_id, base)
+
+    def _aplicar(self, bundle: bytes, cerebro_run_id: int, base: str) -> None:
         arquivo = self.raiz / f"run-{cerebro_run_id}.bundle"
         ref = f"refs/estudio/run-{cerebro_run_id}"
         arquivo.write_bytes(bundle)

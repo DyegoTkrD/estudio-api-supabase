@@ -19,8 +19,10 @@ def diff_id(caminho: str) -> str:
 
 def pendentes(repo: Repo) -> list[dict]:
     """Lista `FileDiff` do front, um por arquivo diferente do HEAD."""
-    repo.git("add", "-A")  # o índice espelha work/; só assim arquivo novo aparece no diff
-    nomes = repo.git("diff", "--cached", "--name-status", "--no-renames", "-z", "HEAD").split(b"\0")
+    with repo.trava:  # escreve no índice; sem a trava, GETs paralelos batem no index.lock
+        repo.git("add", "-A")  # o índice espelha work/; só assim arquivo novo aparece no diff
+        nomes = repo.git("diff", "--cached", "--name-status", "--no-renames", "-z", "HEAD")
+    nomes = nomes.split(b"\0")
     saida = []
     for status, caminho_b in zip(nomes[::2], nomes[1::2], strict=False):
         caminho = caminho_b.decode("utf-8", "surrogateescape")
@@ -80,6 +82,11 @@ def _linhas(patch: str) -> list[dict]:
 
 
 def decidir(repo: Repo, caminho: str, tipo: str, status: str) -> None:
+    with repo.trava:
+        _decidir(repo, caminho, tipo, status)
+
+
+def _decidir(repo: Repo, caminho: str, tipo: str, status: str) -> None:
     if status == "aceito":
         repo.git("commit", "-q", "--only", "-m", f"Aceita {caminho}", "--", caminho)
     elif tipo == "adicionado":
