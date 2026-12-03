@@ -6,13 +6,17 @@ e ambiente mínimo: nada que venha do projeto (ou do agente) é executado pelo E
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from .erros import ErroApi
+
+log = logging.getLogger("estudio_api")
 
 AUTOR = "Estúdio"
 EMAIL = "estudio@localhost"
@@ -86,6 +90,35 @@ class Repo:
             return destino.read_bytes()
         finally:
             destino.unlink(missing_ok=True)
+
+    def arquivo_zip(self, commit: str, prefixo: str) -> Iterator[bytes]:
+        """`git archive` do commit em ZIP, em pedaços: o projeto pode ter centenas de MB."""
+        proc = subprocess.Popen(
+            [
+                "git",
+                *CONFIG,
+                f"--git-dir={self.git_dir}",
+                "archive",
+                "--format=zip",
+                f"--prefix={prefixo}/",
+                commit,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,  # pode citar conteúdo do projeto
+            env=self._env(),
+            cwd=self.raiz,
+        )
+        saida = proc.stdout
+        if saida is None:  # stdout=PIPE garante; só para o tipo
+            raise RuntimeError("git archive sem stdout")
+        try:
+            while pedaco := saida.read(64 * 1024):
+                yield pedaco
+        finally:
+            saida.close()
+            if proc.wait(timeout=120) != 0:
+                # Cabeçalhos já foram: o cliente recebe um ZIP truncado, que não abre.
+                log.warning("git archive falhou raiz=%s", self.raiz.name)
 
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").decode().strip()
