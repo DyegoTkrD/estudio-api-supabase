@@ -19,6 +19,8 @@ from .erros import ErroApi
 
 log = logging.getLogger("estudio_api")
 
+# `info/attributes` vence o `.gitattributes` da árvore (entrada não confiável) no `archive`.
+NEUTRO = "* -export-ignore -export-subst\n"
 AUTOR = "Estúdio"
 EMAIL = "estudio@localhost"
 CONFIG = [
@@ -106,9 +108,13 @@ class Repo:
         # Atributo da árvore (`.gitattributes` do projeto, entrada não confiável) não decide o
         # que sai: `export-ignore` tiraria arquivos e `export-subst` reescreveria conteúdo.
         # `info/attributes` tem precedência sobre os da árvore.
-        info = self.git_dir / "info"
-        info.mkdir(exist_ok=True)
-        (info / "attributes").write_text("* -export-ignore -export-subst\n")
+        atributos = self.git_dir / "info" / "attributes"
+        if not atributos.exists() or atributos.read_text() != NEUTRO:
+            atributos.parent.mkdir(exist_ok=True)
+            # Troca atômica: outra exportação em paralelo nunca lê o arquivo vazio.
+            temporario = atributos.with_name(f"attributes.{os.getpid()}.{threading.get_ident()}")
+            temporario.write_text(NEUTRO)
+            os.replace(temporario, atributos)
         cmd = self._comando(
             "archive", "--format=zip", f"--prefix={prefixo}/", commit, com_work_tree=False
         )
@@ -147,7 +153,11 @@ class Repo:
             # Cabeçalhos já foram: o cliente recebe um ZIP truncado, que não abre.
             log.warning("git archive falhou raiz=%s", self.raiz.name)
             return
-        ao_terminar(total)
+        try:
+            ao_terminar(total)
+        except Exception:
+            # O arquivo já saiu inteiro: o registro não decide o sucesso do envio.
+            log.exception("registro da exportação falhou raiz=%s", self.raiz.name)
 
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").decode().strip()

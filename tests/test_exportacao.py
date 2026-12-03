@@ -133,3 +133,17 @@ def test_sem_sessao(cliente, logado):
     pid = _importar(logado)
     logado.post("/api/session/logout")
     assert cliente.get(f"/api/projects/{pid}/export.zip").status_code == 401
+
+
+def test_registro_que_falha_nao_derruba_o_download(logado, settings, monkeypatch):
+    from estudio_api import exportacao
+
+    def quebra(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    pid = _importar(logado)
+    monkeypatch.setattr(exportacao, "atividade", quebra)
+    r = logado.get(f"/api/projects/{pid}/export.zip")
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert zf.testzip() is None
