@@ -11,6 +11,10 @@ from .erros import ErroApi
 TIMEOUT = httpx.Timeout(10.0, read=60.0)
 
 
+class SessaoInexistente(ErroApi):
+    """404 do Cérebro ao enviar: a sessão sumiu (Cérebro reinstalado). Ao front, 502."""
+
+
 class Cerebro:
     def __init__(self, base_url: str, token: str, transport: httpx.BaseTransport | None = None):
         self._http = httpx.Client(
@@ -21,14 +25,17 @@ class Cerebro:
     def close(self) -> None:
         self._http.close()
 
-    def _req(self, metodo: str, caminho: str, **kw: Any) -> httpx.Response:
+    def _req(
+        self, metodo: str, caminho: str, repassar: tuple[int, ...] = (), **kw: Any
+    ) -> httpx.Response:
+        """`repassar`: status do Cérebro que o chamador trata; o resto chega ao front como 502."""
         try:
             headers = {**self._auth, **kw.pop("headers", {})}
             resp = self._http.request(metodo, caminho, headers=headers, **kw)
         except httpx.HTTPError as exc:
             raise ErroApi(502, "CEREBRO_INDISPONIVEL", "O Cérebro não respondeu.") from exc
         if resp.status_code >= 400:
-            raise _erro_do_cerebro(resp)
+            raise _erro_do_cerebro(resp, repassar)
         return resp
 
     def login_valido(self, usuario: str, senha: str) -> bool:
@@ -59,18 +66,24 @@ class Cerebro:
         return int(resp.json()["sessao_id"])
 
     def enviar(self, sessao_id: int, texto: str, somente_leitura: bool) -> int:
-        resp = self._req(
-            "POST",
-            f"/api/estudio/sessoes/{sessao_id}/mensagens",
-            json={"texto": texto, "somente_leitura": somente_leitura},
-        )
+        try:
+            resp = self._req(
+                "POST",
+                f"/api/estudio/sessoes/{sessao_id}/mensagens",
+                repassar=(404,),
+                json={"texto": texto, "somente_leitura": somente_leitura},
+            )
+        except ErroApi as exc:
+            if exc.status == 404:
+                raise SessaoInexistente(502, exc.codigo, exc.detalhe) from exc
+            raise
         return int(resp.json()["run_id"])
 
     def execucao(self, run_id: int) -> dict[str, Any]:
-        return self._req("GET", f"/api/estudio/execucoes/{run_id}").json()
+        return self._req("GET", f"/api/estudio/execucoes/{run_id}", repassar=(404, 409)).json()
 
     def cancelar(self, run_id: int) -> None:
-        self._req("POST", f"/api/estudio/execucoes/{run_id}/cancelar")
+        self._req("POST", f"/api/estudio/execucoes/{run_id}/cancelar", repassar=(404, 409))
 
     def resultado(self, run_id: int) -> tuple[bytes, str]:
         """Bundle com `refs/heads/run/<rid>` e o commit base em que o agente trabalhou."""
@@ -78,7 +91,7 @@ class Cerebro:
         return resp.content, resp.headers["x-base-commit"]
 
 
-def _erro_do_cerebro(resp: httpx.Response) -> ErroApi:
+def _erro_do_cerebro(resp: httpx.Response, repassar: tuple[int, ...] = ()) -> ErroApi:
     try:
         corpo = resp.json()
         codigo, detalhe = str(corpo["error"]), str(corpo.get("detail", ""))
@@ -92,5 +105,5 @@ def _erro_do_cerebro(resp: httpx.Response) -> ErroApi:
             or "O projeto passa de 25 MB em bundle git, o teto do runtime do Cérebro."
             " Remova binários grandes do ZIP e importe de novo.",
         )
-    status = resp.status_code if resp.status_code in (404, 409) else 502
+    status = resp.status_code if resp.status_code in repassar else 502
     return ErroApi(status, codigo, detalhe or f"O Cérebro respondeu {resp.status_code}.")

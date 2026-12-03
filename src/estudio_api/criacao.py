@@ -131,7 +131,13 @@ def _turno_leitura(request: Request, conn: sqlite3.Connection, texto: str, nova_
     run = cerebro.enviar(sid, _limitado(texto), True)
     limite = time.monotonic() + s.espera_agente_s
     while True:
-        estado = cerebro.execucao(run)
+        try:
+            estado = cerebro.execucao(run)
+        except ErroApi as exc:
+            if exc.status != 404:
+                raise
+            # 404 ao front diria "projeto não existe"; o que sumiu foi o turno no Cérebro.
+            raise ErroApi(502, "AGENTE_FALHOU", "O agente não concluiu.") from exc
         if estado["status"] == "ok":
             # Turno de leitura: um eventual resultado do agente nunca é aplicado.
             return _extrair_json(estado.get("resposta"))

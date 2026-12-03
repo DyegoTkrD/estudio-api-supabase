@@ -56,6 +56,8 @@ class CerebroFalso:
     atraso_enviar: float = 0.0  # alarga a janela de corrida nos testes de concorrência
     # Resposta do cancelar: 409 JA_TERMINOU (terminou antes) ou 404 (execução sumiu).
     erro_cancelar: int | None = None
+    perder_runs: bool = False  # o turno é aceito e some (Cérebro reinstalado no meio)
+    sessoes_criadas: int = 0
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         caminho = req.url.path
@@ -70,17 +72,20 @@ class CerebroFalso:
             self.bundles[m[1]] = req.content
             return httpx.Response(200, json={"repo_id": f"estudio-{m[1]}", "head": "x"})
         if caminho == "/api/estudio/sessoes":
-            sid = len(self.sessoes) + 1
+            self.sessoes_criadas += 1
+            sid = self.sessoes_criadas  # não reusa id de sessão apagada
             self.sessoes[sid] = json.loads(req.content)["projeto_id"]
             return httpx.Response(201, json={"sessao_id": sid})
         if m := re.fullmatch(r"/api/estudio/sessoes/(\d+)/mensagens", caminho):
             time.sleep(self.atraso_enviar)
+            if int(m[1]) not in self.sessoes:
+                return httpx.Response(404, json={"error": "SESSAO_NAO_ENCONTRADA"})
             if self.erro_enviar:
                 return httpx.Response(self.erro_enviar, json={"error": "SESSIONERROR"})
             corpo = json.loads(req.content)
             rid = len(self.mensagens) + 1  # não reusa id de execução apagada
             self.mensagens.append({"sessao": int(m[1]), **corpo})
-            self.runs[rid] = {
+            self.runs[-rid if self.perder_runs else rid] = {
                 "projeto": self.sessoes[int(m[1])],
                 "status": self.proximo_status,
                 "resposta": self.proxima_resposta,

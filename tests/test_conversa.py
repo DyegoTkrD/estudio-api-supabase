@@ -404,3 +404,27 @@ def test_boot_encerra_finalizando_e_reservas_sem_run(logado, settings, cerebro):
     }
     erros = {e for (e,) in _sql(settings, "SELECT erro FROM execucoes WHERE status = 'falha'")}
     assert erros == {"Interrompida por reinício do Estúdio."}
+
+
+def test_sessao_apagada_no_cerebro_e_recriada(logado, settings, cerebro):
+    pid = _importar(logado)
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).json()["runId"]
+    logado.get(f"/api/runs/{rid}")
+    cerebro.sessoes.clear()  # Cérebro reinstalado
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "b"})
+    assert r.status_code == 202, r.text
+    assert [m["sessao"] for m in cerebro.mensagens] == [1, 2]
+    assert _sql(settings, "SELECT cerebro_sessao_id FROM projetos WHERE id = ?", pid) == [(2,)]
+
+
+def test_404_do_cerebro_fora_de_execucao_e_cancelar_vira_502(logado, cerebro):
+    pid = _importar(logado)
+    cerebro.erro_registro = 404
+    r = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"})
+    assert (r.status_code, r.json()["error"]) == (502, "PROJETO_GRANDE_DEMAIS")
+
+
+def test_404_no_poll_do_turno_de_leitura_vira_502(logado, cerebro):
+    cerebro.perder_runs = True
+    r = logado.post("/api/projects/plan/questions", json={"prompt": "x"})
+    assert (r.status_code, r.json()["error"]) == (502, "AGENTE_FALHOU")

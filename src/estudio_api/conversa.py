@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from . import diffs
+from .cerebro import SessaoInexistente
 from .db import agora_iso, atividade
 from .deps import banco, sessao
 from .erros import ErroApi
@@ -30,9 +31,11 @@ class NovaMensagem(BaseModel):
     content: str = Field(min_length=1, max_length=MAX_TEXTO)
 
 
-def sessao_cerebro(request: Request, conn: sqlite3.Connection, linha: sqlite3.Row) -> int:
+def sessao_cerebro(
+    request: Request, conn: sqlite3.Connection, linha: sqlite3.Row, nova: bool = False
+) -> int:
     """Uma sessão do Cérebro por projeto, criada no primeiro turno e reusada."""
-    if linha["cerebro_sessao_id"] is not None:
+    if linha["cerebro_sessao_id"] is not None and not nova:
         return int(linha["cerebro_sessao_id"])
     sid = request.app.state.cerebro.criar_sessao(linha["id"], f"Estúdio: {linha['nome']}")
     conn.execute("UPDATE projetos SET cerebro_sessao_id = ? WHERE id = ?", (sid, linha["id"]))
@@ -108,7 +111,13 @@ def enviar_mensagem(
 
     def turno() -> int:
         cerebro.registrar_projeto(projeto_id, repo.bundle_main())
-        return cerebro.enviar(sessao_cerebro(request, conn, linha), dados.content, False)
+        try:
+            return cerebro.enviar(sessao_cerebro(request, conn, linha), dados.content, False)
+        except SessaoInexistente:
+            # Cérebro reinstalado: a sessão gravada não existe mais. Uma tentativa com outra.
+            conn.execute("UPDATE projetos SET cerebro_sessao_id = NULL WHERE id = ?", (projeto_id,))
+            sid = sessao_cerebro(request, conn, linha, nova=True)
+            return cerebro.enviar(sid, dados.content, False)
 
     iniciar_execucao(conn, run_id, turno)
     msg_id = secrets.token_hex(8)
