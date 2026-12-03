@@ -140,6 +140,22 @@ def _passos(status: str) -> tuple[list[dict], int]:
 
 
 def _finalizar(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict) -> None:
+    """Fecha uma execução em `finalizando`; qualquer erro termina em `falha`, nunca preso."""
+    try:
+        _gravar_fim(request, conn, ex, remoto)
+    except Exception as exc:
+        log.warning("fim não gravado run=%s erro=%s", ex["id"], type(exc).__name__)
+        try:  # se até isto falhar, a varredura do boot encerra a linha
+            conn.execute(
+                "UPDATE execucoes SET status = 'falha', fim = ?, erro = ?"
+                " WHERE id = ? AND status = 'finalizando'",
+                (agora_iso(), "Não deu para gravar o fim da execução.", ex["id"]),
+            )
+        except sqlite3.Error:
+            log.warning("falha não gravada run=%s", ex["id"])
+
+
+def _gravar_fim(request: Request, conn: sqlite3.Connection, ex: sqlite3.Row, remoto: dict) -> None:
     """Grava o estado final; em `ok`, aplica o resultado em work/ sem commit (regra 5)."""
     status = remoto["status"]
     erro = remoto.get("erro")

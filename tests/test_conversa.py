@@ -346,3 +346,61 @@ def test_consulta_de_reserva_velha_sem_run_id_vira_falha(logado, settings, cereb
     run = logado.get(f"/api/runs/{rid}").json()
     assert run["status"] == "falha" and run["error"] == "A execução não chegou ao Cérebro."
     assert logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).status_code == 202
+
+
+def test_insert_da_resposta_falhando_termina_em_falha(logado, settings, cerebro):
+    pid = _importar(logado)
+    _sql(
+        settings,
+        "CREATE TRIGGER quebra BEFORE INSERT ON mensagens WHEN NEW.papel = 'agente'"
+        " BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+    )
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).json()["runId"]
+    assert logado.get(f"/api/runs/{rid}").json()["status"] == "falha"
+    _sql(settings, "DROP TRIGGER quebra")
+    assert logado.post(f"/api/projects/{pid}/messages", json={"content": "b"}).status_code == 202
+
+
+def test_update_final_falhando_termina_em_falha(logado, settings, cerebro):
+    pid = _importar(logado)
+    _sql(
+        settings,
+        "CREATE TRIGGER quebra BEFORE UPDATE ON execucoes WHEN NEW.status = 'ok'"
+        " BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+    )
+    rid = logado.post(f"/api/projects/{pid}/messages", json={"content": "a"}).json()["runId"]
+    run = logado.get(f"/api/runs/{rid}").json()
+    assert run["status"] == "falha" and run["error"] == "Não deu para gravar o fim da execução."
+
+
+def test_boot_encerra_finalizando_e_reservas_sem_run(logado, settings, cerebro):
+    import httpx
+
+    from estudio_api.app import create_app
+
+    linhas = {
+        "finalizando": ("finalizando", 7),
+        "fila": ("fila", None),
+        "rodando": ("rodando", None),
+        "retoma": ("rodando", 8),  # o Cérebro tem o run: a consulta retoma
+    }
+    for rid, (status, crid) in linhas.items():
+        _sql(
+            settings,
+            "INSERT INTO execucoes (id, projeto_id, tipo, cerebro_run_id, status, inicio)"
+            " VALUES (?, ?, 'agente', ?, ?, '2026-01-01T00:00:00Z')",
+            rid,
+            _importar(logado),
+            crid,
+            status,
+        )
+    create_app(settings, httpx.MockTransport(cerebro.handler))
+    linhas = dict(_sql(settings, "SELECT id, status FROM execucoes"))
+    assert linhas == {
+        "finalizando": "falha",
+        "fila": "falha",
+        "rodando": "falha",
+        "retoma": "rodando",
+    }
+    erros = {e for (e,) in _sql(settings, "SELECT erro FROM execucoes WHERE status = 'falha'")}
+    assert erros == {"Interrompida por reinício do Estúdio."}

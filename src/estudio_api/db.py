@@ -124,3 +124,21 @@ def atividade(
         " VALUES (?, ?, ?, ?, ?)",
         (projeto_id, tipo, titulo, detalhe, agora_iso()),
     )
+
+
+def encerrar_interrompidas(caminho: Path) -> int:
+    """No boot: quem finalizava ou ainda não tinha run no Cérebro morreu com o processo.
+
+    `fila`/`rodando` com `cerebro_run_id` ficam: a consulta retoma pelo Cérebro.
+    """
+    conn = conectar(caminho)
+    try:
+        return conn.execute(
+            "UPDATE execucoes SET status = 'falha', fim = ?,"
+            " erro = 'Interrompida por reinício do Estúdio.'"
+            " WHERE status = 'finalizando'"
+            " OR (status IN ('fila', 'rodando') AND cerebro_run_id IS NULL)",
+            (agora_iso(),),
+        ).rowcount
+    finally:
+        conn.close()

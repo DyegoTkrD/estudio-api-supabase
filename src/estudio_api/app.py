@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException
 from . import auth, conversa, criacao, projetos
 from .cerebro import Cerebro
 from .config import Settings
-from .db import migrar
+from .db import encerrar_interrompidas, migrar
 from .erros import ErroApi
 from .relay import assinatura_valida
 
@@ -33,6 +33,8 @@ def create_app(
     settings = settings or Settings()  # variável faltando derruba aqui, no boot
     (settings.data_dir / "projetos").mkdir(parents=True, exist_ok=True)
     migrar(settings.data_dir / "estudio.db")
+    if n := encerrar_interrompidas(settings.data_dir / "estudio.db"):
+        log.warning("execuções interrompidas encerradas no boot: %s", n)
     cerebro = Cerebro(str(settings.cerebro_url), settings.cerebro_token, transport)
 
     @asynccontextmanager
