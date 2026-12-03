@@ -121,6 +121,21 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX permissoes_projeto ON permissoes(projeto_id, concedida_em);
     """,
+    # 4 (PLAN-0004): registro manual de entregas e aprendizados da tela Histórico. O nome do
+    # projeto fica copiado: apagar o projeto solta o vínculo, mas o registro continua legível.
+    """
+    CREATE TABLE registros (
+        id INTEGER PRIMARY KEY,
+        data TEXT NOT NULL CHECK (data GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+        titulo TEXT NOT NULL CHECK (length(titulo) BETWEEN 1 AND 200),
+        projeto_id TEXT REFERENCES projetos(id) ON DELETE SET NULL,
+        projeto_nome TEXT,
+        notas TEXT NOT NULL DEFAULT '' CHECK (length(notas) <= 10000),
+        criado_em TEXT NOT NULL
+    );
+    CREATE INDEX registros_data ON registros(data DESC, id DESC);
+    CREATE INDEX atividades_ocorrida ON atividades(ocorrida_em DESC, id DESC);
+    """,
 ]
 
 

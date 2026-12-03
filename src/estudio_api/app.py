@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException
 
-from . import auth, comandos, conversa, criacao, exportacao, projetos
+from . import auth, comandos, conversa, criacao, exportacao, historico, projetos
 from .cerebro import Cerebro
 from .config import Settings
 from .db import encerrar_interrompidas, migrar
@@ -58,7 +58,7 @@ def create_app(
     app.state.settings = settings
     app.state.cerebro = cerebro
     app.state.supabase_auth = supabase_auth
-    for modulo in (auth, projetos, criacao, conversa, comandos, exportacao):
+    for modulo in (auth, projetos, criacao, conversa, comandos, exportacao, historico):
         app.include_router(modulo.router)
 
     @app.exception_handler(ErroApi)
