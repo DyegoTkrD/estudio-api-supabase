@@ -36,7 +36,8 @@ class SupabaseAuth:
         except httpx.HTTPError as exc:
             raise ErroApi(503, "SUPABASE_INDISPONIVEL", "O Supabase não respondeu.") from exc
 
-        if resposta.status_code in (401, 403):
+        # 400 é token malformado (bad_jwt): para o front é o mesmo que expirado, volta ao login.
+        if resposta.status_code in (400, 401, 403):
             raise ErroApi(401, "NAO_AUTENTICADO", "Entre com sua conta do Supabase.")
         if resposta.status_code != 200:
             raise ErroApi(503, "SUPABASE_INDISPONIVEL", "Não foi possível validar a sessão.")
