@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from test_importacao import _zip, importar
@@ -59,10 +60,58 @@ def test_requirements_utf16_sem_pytest_com_tests_e_conftest(logado):
             "tests/test_a.py": b"",
         },
     )
+    assert s["cmds"] == [
+        "pip install -r requirements.txt && python -m unittest discover -s tests -t ."
+    ]
+    assert "pytest" in s["nota"]
+
+
+def test_requirements_sem_tests_so_instala(logado):
+    s = _sugestoes(logado, {"requirements.txt": b"requests==2\n"})
+    assert s == {"cmds": ["pip install -r requirements.txt"], "nota": None}
+
+
+def test_tests_sem_init_nem_conftest(logado):
+    s = _sugestoes(logado, {"requirements.txt": b"requests==2\n", "tests/test_a.py": b""})
     assert s == {
         "cmds": ["pip install -r requirements.txt && python -m unittest discover -s tests"],
         "nota": None,
     }
+
+
+def test_venv_versionado_sem_instalacao_e_com_nota(logado):
+    s = _sugestoes(
+        logado, {"requirements.txt": b"requests==2\n", ".venv/pyvenv.cfg": b"home = x\n"}
+    )
+    assert s["cmds"] == []
+    assert ".venv" in s["nota"]
+
+
+def test_package_json_com_bom(logado):
+    s = _sugestoes(logado, {"package.json": b"\xef\xbb\xbf" + _pkg({"lint": "eslint ."})})
+    assert s["cmds"] == ["npm install && npm run lint"]
+
+
+def test_package_json_hostil_nao_derruba_o_workspace(logado, monkeypatch):
+    """Aninhamento que estoura a recursão do json (o ZIP real recusaria pela compressão)."""
+    from estudio_api import sugestoes
+
+    monkeypatch.setattr(sugestoes, "_ler", lambda *_a: b"[" * 200_000)
+    s = _sugestoes(logado, {"package.json": _pkg({"test": "x"})})
+    assert s == {"cmds": [], "nota": None}
+
+
+def test_falha_inesperada_nao_derruba_o_workspace(logado, monkeypatch):
+    import subprocess
+
+    from estudio_api import sugestoes
+
+    def lento(*_a, **_k):
+        raise subprocess.TimeoutExpired("git", 120)
+
+    monkeypatch.setattr(sugestoes, "_arquivos_da_raiz", lento)
+    s = _sugestoes(logado, {"requirements.txt": b"requests==2\n"})
+    assert s == {"cmds": [], "nota": None}
 
 
 def test_requirements_hostil_sem_instalacao_e_com_nota(logado):
@@ -82,45 +131,28 @@ def test_sugestao_le_o_head_nao_o_pendente(logado, settings):
     assert logado.get(f"/api/projects/{pid}/workspace").json()["suggestedCommands"] == []
 
 
-@pytest.mark.parametrize(
-    "linha",
-    [
-        "requests==2.32.3",
-        'pandas>=2; python_version>="3.10"',
-        "foo[bar]~=1.2",
-        "pkg==1.0  # comentário",
-        "a>=1,<2",
-        "# só comentário",
-        "",
-    ],
-)
-def test_requirements_aceito(linha):
-    validar_requirements(f"{linha}\n".encode())
+# Os mesmos casos de `TestRequirementsValido` do Cérebro (commit 288d1ac), exportados para
+# casos_requirements_cerebro.json: a sugestão nunca mostra uma instalação que ele recusa.
+_CASOS = json.loads((Path(__file__).parent / "casos_requirements_cerebro.json").read_text())
 
 
-@pytest.mark.parametrize(
-    "linha",
-    [
-        "-e .",
-        "--index-url http://x",
-        "-r outro.txt",
-        "git+https://h/r",
-        "pkg @ https://h/p.whl",
-        "pkg@https://h/p.whl",
-        "./lib",
-        "/abs/p",
-        "~/p",
-        "pacote.whl",
-        "x \\",
-    ],
-)
-def test_requirements_recusado(linha):
-    with pytest.raises(RequirementsInvalido):
-        validar_requirements(f"{linha}\n".encode())
+@pytest.mark.parametrize("nome", sorted(_CASOS["aceitos"]))
+def test_requirements_aceito_como_no_cerebro(nome):
+    validar_requirements(bytes.fromhex(_CASOS["aceitos"][nome]))
 
 
-def test_requirements_limites():
-    with pytest.raises(RequirementsInvalido):
-        validar_requirements(b"a==1\n" * 50_000)
-    with pytest.raises(RequirementsInvalido):
-        validar_requirements(b"\xff\xfe\x00\xd8")  # UTF-16 com surrogate solto
+@pytest.mark.parametrize("nome", sorted(_CASOS["recusados"]))
+def test_requirements_recusado_como_no_cerebro(nome):
+    dados, linha = _CASOS["recusados"][nome]
+    with pytest.raises(RequirementsInvalido, match=linha):
+        validar_requirements(bytes.fromhex(dados))
+
+
+def test_linha_patologica_nao_custa_tempo():
+    import time
+
+    for linha in (" " * 100_000, "a" + " " * 100_000 + "!", "a==1" + " " * 900 + ","):
+        inicio = time.perf_counter()
+        with pytest.raises(RequirementsInvalido):
+            validar_requirements(f"{linha}\n".encode())
+        assert time.perf_counter() - inicio < 0.5
