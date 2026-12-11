@@ -62,7 +62,16 @@ def test_zip_comum(logado, settings, cerebro):
     assert [p["id"] for p in lista] == [pid]
     assert lista[0]["origin"] == "zip" and lista[0]["pendingDiffs"] == 0
     ws = logado.get(f"/api/projects/{pid}/workspace").json()
-    assert set(ws) == {"project", "files", "diffs", "messages", "commands", "permissions"}
+    assert set(ws) == {
+        "project",
+        "files",
+        "diffs",
+        "messages",
+        "commands",
+        "permissions",
+        "suggestedCommands",
+        "suggestedCommandsNote",
+    }
     assert {f["name"] for f in ws["files"]} == {"index.html", "package.json", "scripts", "src"}
 
 

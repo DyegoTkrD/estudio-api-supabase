@@ -16,7 +16,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Request, UploadFile
 from pydantic import BaseModel
 
-from . import diffs, importacao
+from . import diffs, importacao, sugestoes
 from .db import agora_iso, atividade
 from .deps import banco, sessao
 from .erros import ErroApi
@@ -156,8 +156,11 @@ def workspace(request: Request, conn: sqlite3.Connection, projeto_id: str) -> di
         "SELECT * FROM permissoes WHERE projeto_id = ? ORDER BY concedida_em DESC, id DESC",
         (projeto_id,),
     ).fetchall()
+    sugeridos, nota = sugestoes.sugerir(repo)
     return {
         "project": resumo(request, conn, linha),
+        "suggestedCommands": sugeridos,
+        "suggestedCommandsNote": nota,
         "files": _arvore(caminhos + [c for c, t in mudancas.items() if t == "removido"], mudancas),
         "diffs": pendentes,
         "messages": [mensagem_front(m) for m in mensagens],
