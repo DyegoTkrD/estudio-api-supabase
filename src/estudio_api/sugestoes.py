@@ -141,7 +141,10 @@ def _motivo_da_linha(linha: str) -> str | None:
     if linha.startswith((".", "/", "~", "\\")) or "\\" in linha or "/" in linha.split(";")[0]:
         return "caminho local"
     nome = re.split(r"[\s\[;<>=!~]", linha, maxsplit=1)[0].lower()
-    if nome.endswith(_ARQUIVO_DE_PACOTE):
+    # O pip olha o texto inteiro antes do `;` (`pkg==1.0.zip` vira arquivo da worktree).
+    if nome.endswith(_ARQUIVO_DE_PACOTE) or linha.split(";")[0].strip().lower().endswith(
+        _ARQUIVO_DE_PACOTE
+    ):
         return "arquivo de pacote local"
     if _ESPECIFICACAO.fullmatch(linha) is None:
         return "não é uma especificação de pacote por nome (`nome[extras] op versão ; marcador`)"
@@ -280,6 +283,6 @@ def sugerir(repo: Repo) -> tuple[list[str], str | None]:
     except Exception as exc:  # noqa: BLE001
         # Arquivo do projeto é entrada não confiável (regra 3): nada nele derruba o workspace.
         # Sem log do conteúdo; o tipo basta.
-        log.warning("sugestoes falharam erro=%s", type(exc).__name__)
+        log.warning("sugestoes falharam erro=%s", type(exc).__name__, exc_info=True)
         return [], None
     return (node + python)[:MAX_SUGESTOES], nota

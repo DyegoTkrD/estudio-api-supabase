@@ -131,7 +131,7 @@ def test_sugestao_le_o_head_nao_o_pendente(logado, settings):
     assert logado.get(f"/api/projects/{pid}/workspace").json()["suggestedCommands"] == []
 
 
-# Os mesmos casos de `TestRequirementsValido` do Cérebro (commit 288d1ac), exportados para
+# Os mesmos casos de `TestRequirementsValido` do Cérebro (commit 1377054), exportados para
 # casos_requirements_cerebro.json: a sugestão nunca mostra uma instalação que ele recusa.
 _CASOS = json.loads((Path(__file__).parent / "casos_requirements_cerebro.json").read_text())
 
