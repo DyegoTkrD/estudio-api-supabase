@@ -27,7 +27,7 @@ class RequirementsInvalido(ValueError):
 
 
 # ── Cópia literal da regra do Cérebro (SecondBrain_Dyego/tools/sbrain/team.py,
-# `requirements_valido`, commit 288d1ac do PLAN-0014), com `TeamError` trocado por
+# `requirements_valido`, commits 288d1ac e 1377054 do PLAN-0014), com `TeamError` trocado por
 # `RequirementsInvalido`. Mudou lá, muda aqui: tests/test_sugestoes.py roda os mesmos casos.
 
 REQUIREMENTS_MAX_BYTES = 200 * 1024
